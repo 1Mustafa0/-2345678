@@ -1,0 +1,506 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "User Profile",
+      "description": "Authenticated student account profile and theme preference stored privately per user.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth UID matching the document ID.",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "description": "Verified Google account email address (PII, owner-only).",
+          "maxLength": 254
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Student display name.",
+          "maxLength": 120
+        },
+        "photoURL": {
+          "type": "string",
+          "description": "Optional profile avatar URL.",
+          "maxLength": 500
+        },
+        "preferredTheme": {
+          "type": "string",
+          "enum": ["light", "dark"],
+          "description": "Saved light or dark theme preference."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when account record was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when account record was last updated."
+        }
+      },
+      "required": ["uid", "email", "displayName", "preferredTheme", "createdAt", "updatedAt"]
+    },
+    "Course": {
+      "title": "Course",
+      "description": "Cloud-synced subject or course folder belonging to a user.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "folderId": {
+          "type": "string",
+          "description": "Optional ID of the CourseFolder containing this course.",
+          "maxLength": 128
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "name", "createdAt", "updatedAt"]
+    },
+    "CourseFolder": {
+      "title": "Course Folder",
+      "description": "User-created folder for grouping multiple courses/subjects together.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "name", "createdAt", "updatedAt"]
+    },
+    "CloudLecture": {
+      "title": "Cloud Lecture",
+      "description": "Cloud-synced lecture metadata, executive overview, and source summary.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "course": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "folderId": {
+          "type": "string",
+          "description": "Optional direct folder ID (empty to inherit course folder, 'unfiled' to detach from all folders).",
+          "maxLength": 128
+        },
+        "sortOrder": {
+          "type": "number",
+          "description": "Optional manual drag-and-drop display order (0..1000000)."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["processing", "done", "failed"]
+        },
+        "sourceType": {
+          "type": "string",
+          "enum": ["pdf", "pptx", "ppt", "audio", "video"]
+        },
+        "sectionMode": {
+          "type": "string",
+          "enum": ["slides", "topics"]
+        },
+        "slideCount": {
+          "type": "number"
+        },
+        "embeddedVideoCount": {
+          "type": "number"
+        },
+        "hasAudio": {
+          "type": "boolean"
+        },
+        "hasSlides": {
+          "type": "boolean"
+        },
+        "importantCount": {
+          "type": "number"
+        },
+        "hasSummaries": {
+          "type": "boolean"
+        },
+        "hasStudyKit": {
+          "type": "boolean"
+        },
+        "hasTranscript": {
+          "type": "boolean",
+          "description": "True when full transcript segments are backed up in transcriptChunks subcollection."
+        },
+        "duration": {
+          "type": "number"
+        },
+        "overview": {
+          "type": "string",
+          "maxLength": 1200
+        },
+        "driveAudioFileId": {
+          "type": "string",
+          "description": "Optional Google Drive file ID in the owner's own Google Drive storing the compact MP3 audio.",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "driveAudioName": {
+          "type": "string",
+          "description": "Optional display filename of the audio copy saved in the user's Google Drive.",
+          "maxLength": 160
+        },
+        "driveSlidesFileId": {
+          "type": "string",
+          "description": "Optional Google Drive file ID in the owner's own Google Drive storing the slides PDF.",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "driveSlidesName": {
+          "type": "string",
+          "description": "Optional display filename of the slides copy saved in the user's Google Drive.",
+          "maxLength": 160
+        },
+        "shareId": {
+          "type": "string",
+          "description": "Optional high-entropy token for public read-only sharing.",
+          "maxLength": 64
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "title",
+        "course",
+        "status",
+        "sourceType",
+        "sectionMode",
+        "slideCount",
+        "embeddedVideoCount",
+        "hasAudio",
+        "hasSlides",
+        "importantCount",
+        "hasSummaries",
+        "hasStudyKit",
+        "duration",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CloudSlideSummary": {
+      "title": "Cloud Slide Summary",
+      "description": "Structured summary for a single slide or topic synced to the cloud.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "slide": {
+          "type": "number"
+        },
+        "title": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "takeaway": {
+          "type": "string",
+          "maxLength": 400
+        },
+        "bullets": {
+          "type": "array",
+          "description": "Up to 8 concise summary bullet strings."
+        },
+        "keyTerms": {
+          "type": "array",
+          "description": "Up to 8 key technical term strings."
+        },
+        "examTip": {
+          "type": "string",
+          "maxLength": 320
+        },
+        "sourceText": {
+          "type": "string",
+          "description": "Extracted plain text from the original slide so slide content remains readable even if server disk resets.",
+          "maxLength": 2500
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "slide", "bullets", "updatedAt"]
+    },
+    "CloudTranscriptChunk": {
+      "title": "Cloud Transcript Chunk",
+      "description": "Chunk of up to 150 analyzed transcript segments stored under a lecture so full transcripts survive server restarts and work across devices.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "chunkIndex": {
+          "type": "number",
+          "description": "Zero-based sequential chunk index (0..199)."
+        },
+        "segments": {
+          "type": "array",
+          "description": "Up to 150 AnalyzedSegment objects containing timestamps, text, slide number, importance, and pause markers."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "chunkIndex", "segments", "updatedAt"]
+    },
+    "CloudStudyKit": {
+      "title": "Cloud Study Kit",
+      "description": "Saved MCQ quiz and flashcards synced across user devices.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "quiz": {
+          "type": "array",
+          "description": "Up to 16 MCQ question objects."
+        },
+        "flashcards": {
+          "type": "array",
+          "description": "Up to 20 flashcard objects."
+        },
+        "generatedAt": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "quiz", "flashcards", "generatedAt", "updatedAt"]
+    },
+    "CloudSlideNote": {
+      "title": "Cloud Slide Note",
+      "description": "Personal study note written by the student beneath a single slide.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "slide": {
+          "type": "number"
+        },
+        "text": {
+          "type": "string",
+          "maxLength": 4000
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "slide", "text", "updatedAt"]
+    },
+    "CloudSlideOverrides": {
+      "title": "Cloud Slide Overrides",
+      "description": "Manual segment-to-slide reassignment overrides saved per lecture.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "overrides": {
+          "type": "object",
+          "description": "Map of segment index string to target slide number (max 1000 entries)."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "overrides", "updatedAt"]
+    },
+    "SharedLecture": {
+      "title": "Shared Lecture Snapshot",
+      "description": "Sanitized public read-only lecture summary snapshot accessible via a high-entropy share link without requiring sign-in. Excludes emails, Drive file IDs, media tokens, and personal slide notes.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "lectureId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "course": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "sectionMode": {
+          "type": "string",
+          "enum": ["slides", "topics"]
+        },
+        "slideCount": {
+          "type": "number"
+        },
+        "duration": {
+          "type": "number"
+        },
+        "hasAudio": {
+          "type": "boolean"
+        },
+        "hasSlides": {
+          "type": "boolean"
+        },
+        "importantCount": {
+          "type": "number"
+        },
+        "overview": {
+          "type": "string",
+          "maxLength": 1500
+        },
+        "slideSummaries": {
+          "type": "array",
+          "description": "Structured summaries per slide/topic (max 250 entries)."
+        },
+        "segments": {
+          "type": "array",
+          "description": "Sanitized transcript segments (max 450 entries)."
+        },
+        "studyKit": {
+          "type": "object",
+          "description": "Optional quiz and flashcards snapshot."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "lectureId",
+        "title",
+        "course",
+        "sectionMode",
+        "slideCount",
+        "duration",
+        "hasAudio",
+        "hasSlides",
+        "importantCount",
+        "slideSummaries",
+        "segments",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private user profile documents (owner-only read/write)."
+    },
+    "/users/{userId}/courses/{courseId}": {
+      "schema": { "$ref": "#/entities/Course" },
+      "description": "User-owned course/subject records, optionally grouped inside a course folder."
+    },
+    "/users/{userId}/courseFolders/{folderId}": {
+      "schema": { "$ref": "#/entities/CourseFolder" },
+      "description": "User-owned folders that group related courses/subjects together."
+    },
+    "/users/{userId}/lectures/{lectureId}": {
+      "schema": { "$ref": "#/entities/CloudLecture" },
+      "description": "User-owned cloud-synced lecture metadata and overviews."
+    },
+    "/users/{userId}/lectures/{lectureId}/summaries/{slideId}": {
+      "schema": { "$ref": "#/entities/CloudSlideSummary" },
+      "description": "Structured summaries and extracted slide source text per slide or topic under a user lecture."
+    },
+    "/users/{userId}/lectures/{lectureId}/transcriptChunks/{chunkId}": {
+      "schema": { "$ref": "#/entities/CloudTranscriptChunk" },
+      "description": "Chunked full transcript segments (up to 150 per doc) under a user lecture so transcripts survive server restarts."
+    },
+    "/users/{userId}/lectures/{lectureId}/studyKit/{kitId}": {
+      "schema": { "$ref": "#/entities/CloudStudyKit" },
+      "description": "Saved quiz and flashcards under a user lecture."
+    },
+    "/users/{userId}/lectures/{lectureId}/notes/{slideId}": {
+      "schema": { "$ref": "#/entities/CloudSlideNote" },
+      "description": "Personal student notes per slide under a user lecture."
+    },
+    "/users/{userId}/lectures/{lectureId}/overrides/{overrideId}": {
+      "schema": { "$ref": "#/entities/CloudSlideOverrides" },
+      "description": "Manual segment-to-slide reassignment overrides under a user lecture."
+    },
+    "/sharedLectures/{shareId}": {
+      "schema": { "$ref": "#/entities/SharedLecture" },
+      "description": "Public read-only shared lecture snapshots keyed by high-entropy token. Single-document get is public; list is disabled; create/update/delete require verified owner."
+    }
+  }
+}

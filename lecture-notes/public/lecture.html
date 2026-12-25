@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>المحاضرة</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link href="https://fonts.googleapis.com/css2?family=Cairo:wght@400;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<div class="wrap">
+  <header class="top">
+    <h1 id="title">…</h1>
+    <a href="/">← كل المحاضرات</a>
+  </header>
+  <div id="state"></div>
+  <div id="content" hidden>
+    <div class="toolbar">
+      <label><input type="checkbox" id="onlyImp"> المهم بس</label>
+      <label><input type="checkbox" id="onlyExtra"> الشرح الزيادة بس</label>
+      <label><input type="checkbox" id="hideSide"> اخفي الكلام الجانبي</label>
+      <label><input type="checkbox" id="follow" checked> تابع التسجيل</label>
+      <span>
+        <button class="ghost" id="smaller" aria-label="تصغير الخط">أ-</button>
+        <button class="ghost" id="bigger" aria-label="تكبير الخط">أ+</button>
+      </span>
+      <button class="ghost" id="print">طباعة</button>
+    </div>
+    <p class="muted">🔹 الخلفية الزرقا = شرح أو مثال زيادة عن اللي مكتوب في السلايد · الباهت = كلام جانبي</p>
+    <details class="card points" id="points" open>
+      <summary id="pointsTitle"></summary>
+      <ol id="pointsList"></ol>
+    </details>
+    <div id="slides"></div>
+  </div>
+</div>
+<div class="player" id="player" hidden><audio id="audio" controls preload="metadata"></audio></div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+<script src="/viewer.js"></script>
+</body>
+</html>

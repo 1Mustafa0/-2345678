@@ -1,0 +1,404 @@
+import { clearDriveAccessToken, getDriveAccessToken } from './firebase';
+
+export const DRIVE_FOLDER_NAME = 'ملخص المحاضرات — تسجيلات';
+export const DRIVE_APP_TAG = 'lecture-notes';
+
+export class DriveAuthError extends Error {
+  constructor(message = 'انتهت جلسة Google Drive — أعد الربط للمتابعة.') {
+    super(message);
+    this.name = 'DriveAuthError';
+  }
+}
+
+export interface DriveUploadResult {
+  fileId: string;
+  fileName: string;
+  size: number;
+}
+
+const folderIdCacheByUid = new Map<string, string>();
+
+function requireToken(uid?: string | null): string {
+  const token = getDriveAccessToken(uid);
+  if (!token) throw new DriveAuthError();
+  return token;
+}
+
+function sanitizeAudioFileName(title: string, fallbackId: string): string {
+  const clean = title
+    .replace(/[\\/:*?"<>|\u0000-\u001F]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 110);
+  const base = clean || `lecture_${fallbackId.slice(0, 12)}`;
+  return base.toLowerCase().endsWith('.mp3') ? base : `${base}.mp3`;
+}
+
+export function clearDriveFolderCache(): void {
+  folderIdCacheByUid.clear();
+}
+
+/**
+ * Find or create the app's dedicated folder inside the signed-in user's own Google Drive.
+ * Uses the least-privilege drive.file scope so the app only ever sees files it created.
+ */
+export async function ensureAppDriveFolder(uid: string, tokenOverride?: string): Promise<string> {
+  const token = tokenOverride || requireToken(uid);
+  const cached = folderIdCacheByUid.get(uid);
+  if (cached) {
+    // Quickly verify the cached folder still exists and isn't trashed.
+    try {
+      const checkRes = await fetch(
+        `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(cached)}?fields=id,trashed`,
+        { headers: { Authorization: `Bearer ${token}` } }
+      );
+      if (checkRes.status === 401) {
+        clearDriveAccessToken();
+        throw new DriveAuthError();
+      }
+      if (checkRes.ok) {
+        const meta = (await checkRes.json()) as { id?: string; trashed?: boolean };
+        if (meta.id && !meta.trashed) return meta.id;
+      }
+    } catch (err) {
+      if (err instanceof DriveAuthError) throw err;
+    }
+    folderIdCacheByUid.delete(uid);
+  }
+
+  const query = encodeURIComponent(
+    `mimeType = 'application/vnd.google-apps.folder' and trashed = false and appProperties has { key='app' and value='${DRIVE_APP_TAG}' }`
+  );
+  const listRes = await fetch(
+    `https://www.googleapis.com/drive/v3/files?q=${query}&fields=files(id,name)&pageSize=5&spaces=drive`,
+    { headers: { Authorization: `Bearer ${token}` } }
+  );
+  if (listRes.status === 401) {
+    clearDriveAccessToken();
+    throw new DriveAuthError();
+  }
+  if (!listRes.ok) {
+    throw new Error('تعذّر الوصول لمجلد التطبيق على Google Drive.');
+  }
+  const listData = (await listRes.json()) as { files?: Array<{ id?: string; name?: string }> };
+  const existingId = listData.files?.[0]?.id;
+  if (existingId) {
+    folderIdCacheByUid.set(uid, existingId);
+    return existingId;
+  }
+
+  const createRes = await fetch('https://www.googleapis.com/drive/v3/files?fields=id', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      name: DRIVE_FOLDER_NAME,
+      mimeType: 'application/vnd.google-apps.folder',
+      appProperties: { app: DRIVE_APP_TAG },
+    }),
+  });
+  if (createRes.status === 401) {
+    clearDriveAccessToken();
+    throw new DriveAuthError();
+  }
+  if (!createRes.ok) {
+    throw new Error('تعذّر إنشاء مجلد التسجيلات في Google Drive.');
+  }
+  const created = (await createRes.json()) as { id?: string };
+  if (!created.id) {
+    throw new Error('تعذّر إنشاء مجلد التسجيلات في Google Drive.');
+  }
+  folderIdCacheByUid.set(uid, created.id);
+  return created.id;
+}
+
+/**
+ * Upload a compact lecture audio blob to the current user's own Google Drive using
+ * resumable upload so even 1-2 hour lectures upload reliably with live progress %.
+ */
+export async function uploadAudioBlobToDrive(opts: {
+  uid: string;
+  lectureId: string;
+  title: string;
+  blob: Blob;
+  token?: string;
+  onProgress?: (pct: number) => void;
+}): Promise<DriveUploadResult> {
+  const token = opts.token || requireToken(opts.uid);
+  const folderId = await ensureAppDriveFolder(opts.uid, token);
+  const fileName = sanitizeAudioFileName(opts.title, opts.lectureId);
+  const mimeType = opts.blob.type || 'audio/mpeg';
+
+  // Step 1: initiate resumable upload session
+  const initRes = await fetch(
+    'https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&fields=id,name,size',
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json; charset=UTF-8',
+        'X-Upload-Content-Type': mimeType,
+        'X-Upload-Content-Length': String(opts.blob.size),
+      },
+      body: JSON.stringify({
+        name: fileName,
+        parents: [folderId],
+        mimeType,
+        appProperties: {
+          app: DRIVE_APP_TAG,
+          lectureId: opts.lectureId,
+        },
+      }),
+    }
+  );
+  if (initRes.status === 401) {
+    clearDriveAccessToken();
+    throw new DriveAuthError();
+  }
+  if (!initRes.ok) {
+    throw new Error('تعذّر بدء رفع الملف الصوتي إلى Google Drive.');
+  }
+  const uploadUrl = initRes.headers.get('Location');
+  if (!uploadUrl) {
+    throw new Error('لم يصل رابط الرفع من Google Drive.');
+  }
+
+  // Step 2: PUT binary payload via XHR for reliable progress updates
+  const uploaded = await new Promise<{ id?: string; name?: string; size?: string }>(
+    (resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open('PUT', uploadUrl, true);
+      xhr.setRequestHeader('Content-Type', mimeType);
+      xhr.upload.onprogress = (ev) => {
+        if (ev.lengthComputable && opts.onProgress) {
+          const pct = Math.min(99, Math.max(1, Math.round((ev.loaded / ev.total) * 100)));
+          opts.onProgress(pct);
+        }
+      };
+      xhr.onload = () => {
+        if (xhr.status === 401) {
+          clearDriveAccessToken();
+          reject(new DriveAuthError());
+          return;
+        }
+        if (xhr.status >= 200 && xhr.status < 300) {
+          try {
+            resolve(JSON.parse(xhr.responseText || '{}') as { id?: string; name?: string; size?: string });
+          } catch {
+            reject(new Error('استجابة غير صالحة من Google Drive بعد الرفع.'));
+          }
+          return;
+        }
+        reject(new Error('فشل رفع الملف الصوتي إلى Google Drive.'));
+      };
+      xhr.onerror = () => reject(new Error('انقطع الاتصال أثناء رفع الصوت إلى Google Drive.'));
+      xhr.send(opts.blob);
+    }
+  );
+
+  if (!uploaded.id) {
+    throw new Error('لم يتم استلام معرّف الملف من Google Drive.');
+  }
+  opts.onProgress?.(100);
+  return {
+    fileId: uploaded.id,
+    fileName: uploaded.name || fileName,
+    size: Number(uploaded.size || opts.blob.size),
+  };
+}
+
+/**
+ * Download an audio recording from the current user's own Google Drive.
+ */
+export async function downloadAudioFromDrive(
+  fileId: string,
+  uid?: string | null,
+  tokenOverride?: string
+): Promise<Blob> {
+  const token = tokenOverride || requireToken(uid);
+  const res = await fetch(
+    `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media`,
+    { headers: { Authorization: `Bearer ${token}` } }
+  );
+  if (res.status === 401) {
+    clearDriveAccessToken();
+    throw new DriveAuthError();
+  }
+  if (res.status === 404) {
+    throw new Error('ملف الصوت مش موجود في Google Drive (ممكن يكون اتمسح من حسابك).');
+  }
+  if (!res.ok) {
+    throw new Error('تعذّر تحميل الصوت من Google Drive.');
+  }
+  const blob = await res.blob();
+  if (!blob || blob.size === 0) {
+    throw new Error('ملف الصوت المحمّل من Google Drive فارغ.');
+  }
+  return blob;
+}
+
+/**
+ * Delete a lecture's audio copy from the user's own Google Drive.
+ * Only invoke after explicit user confirmation!
+ */
+export async function deleteAudioFromDrive(
+  fileId: string,
+  uid?: string | null,
+  tokenOverride?: string
+): Promise<boolean> {
+  if (!fileId) return false;
+  const token = tokenOverride || requireToken(uid);
+  const res = await fetch(
+    `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}`,
+    {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${token}` },
+    }
+  );
+  if (res.status === 401) {
+    clearDriveAccessToken();
+    throw new DriveAuthError();
+  }
+  if (res.status === 404 || res.status === 204 || res.ok) {
+    return true;
+  }
+  throw new Error('تعذّر حذف الملف الصوتي من Google Drive.');
+}
+
+function sanitizeSlidesFileName(title: string, fallbackId: string): string {
+  const clean = title
+    .replace(/[\\/:*?"<>|\u0000-\u001F]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 105);
+  const base = clean || `slides_${fallbackId.slice(0, 12)}`;
+  return base.toLowerCase().endsWith('.pdf') ? base : `${base} — slides.pdf`;
+}
+
+/**
+ * Upload a lecture's slides PDF to the current user's own Google Drive folder
+ * using resumable upload so slides survive server restarts and sync across devices.
+ */
+export async function uploadSlidesBlobToDrive(opts: {
+  uid: string;
+  lectureId: string;
+  title: string;
+  blob: Blob;
+  token?: string;
+  onProgress?: (pct: number) => void;
+}): Promise<DriveUploadResult> {
+  const token = opts.token || requireToken(opts.uid);
+  const folderId = await ensureAppDriveFolder(opts.uid, token);
+  const fileName = sanitizeSlidesFileName(opts.title, opts.lectureId);
+  const mimeType = opts.blob.type || 'application/pdf';
+
+  const initRes = await fetch(
+    'https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&fields=id,name,size',
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json; charset=UTF-8',
+        'X-Upload-Content-Type': mimeType,
+        'X-Upload-Content-Length': String(opts.blob.size),
+      },
+      body: JSON.stringify({
+        name: fileName,
+        parents: [folderId],
+        mimeType,
+        appProperties: {
+          app: DRIVE_APP_TAG,
+          lectureId: opts.lectureId,
+          kind: 'slides',
+        },
+      }),
+    }
+  );
+  if (initRes.status === 401) {
+    clearDriveAccessToken();
+    throw new DriveAuthError();
+  }
+  if (!initRes.ok) {
+    throw new Error('تعذّر بدء رفع ملف السلايدات إلى Google Drive.');
+  }
+  const uploadUrl = initRes.headers.get('Location');
+  if (!uploadUrl) {
+    throw new Error('لم يصل رابط رفع السلايدات من Google Drive.');
+  }
+
+  const uploaded = await new Promise<{ id?: string; name?: string; size?: string }>(
+    (resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open('PUT', uploadUrl, true);
+      xhr.setRequestHeader('Content-Type', mimeType);
+      xhr.upload.onprogress = (ev) => {
+        if (ev.lengthComputable && opts.onProgress) {
+          const pct = Math.min(99, Math.max(1, Math.round((ev.loaded / ev.total) * 100)));
+          opts.onProgress(pct);
+        }
+      };
+      xhr.onload = () => {
+        if (xhr.status === 401) {
+          clearDriveAccessToken();
+          reject(new DriveAuthError());
+          return;
+        }
+        if (xhr.status >= 200 && xhr.status < 300) {
+          try {
+            resolve(
+              JSON.parse(xhr.responseText || '{}') as { id?: string; name?: string; size?: string }
+            );
+          } catch {
+            reject(new Error('استجابة غير صالحة من Google Drive بعد رفع السلايدات.'));
+          }
+          return;
+        }
+        reject(new Error('فشل رفع ملف السلايدات إلى Google Drive.'));
+      };
+      xhr.onerror = () => reject(new Error('انقطع الاتصال أثناء رفع السلايدات إلى Google Drive.'));
+      xhr.send(opts.blob);
+    }
+  );
+
+  if (!uploaded.id) {
+    throw new Error('لم يتم استلام معرّف ملف السلايدات من Google Drive.');
+  }
+  opts.onProgress?.(100);
+  return {
+    fileId: uploaded.id,
+    fileName: uploaded.name || fileName,
+    size: Number(uploaded.size || opts.blob.size),
+  };
+}
+
+/**
+ * Download a slides PDF from the current user's own Google Drive.
+ */
+export async function downloadSlidesFromDrive(
+  fileId: string,
+  uid?: string | null,
+  tokenOverride?: string
+): Promise<Blob> {
+  const token = tokenOverride || requireToken(uid);
+  const res = await fetch(
+    `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media`,
+    { headers: { Authorization: `Bearer ${token}` } }
+  );
+  if (res.status === 401) {
+    clearDriveAccessToken();
+    throw new DriveAuthError();
+  }
+  if (res.status === 404) {
+    throw new Error('ملف السلايدات مش موجود في Google Drive (ممكن يكون اتمسح من حسابك).');
+  }
+  if (!res.ok) {
+    throw new Error('تعذّر تحميل السلايدات من Google Drive.');
+  }
+  const blob = await res.blob();
+  if (!blob || blob.size === 0) {
+    throw new Error('ملف السلايدات المحمّل من Google Drive فارغ.');
+  }
+  return blob;
+}

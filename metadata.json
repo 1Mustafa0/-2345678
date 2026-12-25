@@ -1,0 +1,6 @@
+{
+  "name": "ملخص المحاضرات",
+  "description": "ارفع تسجيل المحاضرة وملف الشرح PDF لتحصل على تفريغ مرتبط بكل سلايد مع تعليم النقط المهمة والامتحان.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

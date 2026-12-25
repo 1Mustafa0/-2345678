@@ -1,0 +1,22 @@
+{
+  "name": "lecture-notes",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Upload a lecture recording + slides, get a transcript aligned to the slides with the professor's key points highlighted.",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "demo": "MOCK_AI=1 node server.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "@anthropic-ai/sdk": "latest",
+    "@google/genai": "^3.12.0",
+    "dotenv": "^16.4.5",
+    "express": "^4.19.2",
+    "multer": "^1.4.5-lts.1",
+    "openai": "^4.77.0"
+  }
+}

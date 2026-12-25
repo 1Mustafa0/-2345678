@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ملخص المحاضرات</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link href="https://fonts.googleapis.com/css2?family=Cairo:wght@400;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<div class="wrap">
+  <header class="top"><h1>📚 ملخص المحاضرات</h1></header>
+  <div id="demo" class="notice" hidden>الوضع التجريبي شغال: النص اللي هيطلع تجريبي ومش من التسجيل الحقيقي.</div>
+
+  <form id="form" class="card">
+    <strong>ارفع محاضرة جديدة</strong>
+    <label for="title">اسم المحاضرة</label>
+    <input id="title" type="text" placeholder="مثلًا: Databases - المحاضرة 3" maxlength="120">
+
+    <label for="media">التسجيل (صوت أو فيديو)</label>
+    <input id="media" type="file" accept="audio/*,video/*" required>
+
+    <label for="slides">ملف الشرح (PDF)</label>
+    <input id="slides" type="file" accept="application/pdf" required>
+    <div class="muted">لو الشرح PowerPoint اعمله Export كـ PDF الأول.</div>
+
+    <label for="language">لغة المحاضرة</label>
+    <select id="language">
+      <option value="auto">عربي وإنجليزي مخلوطين (تلقائي)</option>
+      <option value="ar">عربي أغلب الوقت</option>
+      <option value="en">إنجليزي</option>
+    </select>
+
+    <div id="codeRow" hidden>
+      <label for="code">كود الدخول</label>
+      <input id="code" type="password" autocomplete="off">
+    </div>
+
+    <p><button id="go" type="submit">ابدأ المعالجة</button></p>
+    <div id="msg" class="muted"></div>
+    <div class="bar" id="barWrap" hidden><i id="bar"></i></div>
+  </form>
+
+  <div class="card">
+    <strong>المحاضرات</strong>
+    <ul class="list" id="list"><li class="muted">بحمّل…</li></ul>
+  </div>
+</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+<script src="/upload.js"></script>
+</body>
+</html>

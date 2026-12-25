@@ -1,0 +1,473 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ---- Shared hardened primitives ----
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isVerifiedUser() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidShareId(id) {
+      return id is string && id.size() >= 20 && id.size() <= 64 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isOptString(data, field, maxLen) {
+      return !(field in data) || (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    function isStringList(val, maxLen) {
+      return val is list && val.size() <= maxLen && (val.size() == 0 || val[0] is string);
+    }
+
+    // ---- Validation blueprints ----
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'displayName', 'preferredTheme', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'displayName', 'photoURL', 'preferredTheme', 'createdAt', 'updatedAt'])
+        && data.uid is string && data.uid == userId && isValidId(data.uid)
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 254
+        && data.displayName is string && data.displayName.size() <= 120
+        && isOptString(data, 'photoURL', 500)
+        && data.preferredTheme is string && data.preferredTheme in ['light', 'dark']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCourse(data, userId) {
+      return data.keys().hasAll(['ownerId', 'name', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'name', 'folderId', 'createdAt', 'updatedAt'])
+        && data.ownerId is string && data.ownerId == userId && isValidId(data.ownerId)
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 80
+        && (!('folderId' in data) || data.folderId == '' || isValidId(data.folderId))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCourseFolder(data, userId) {
+      return data.keys().hasAll(['ownerId', 'name', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'name', 'createdAt', 'updatedAt'])
+        && data.ownerId is string && data.ownerId == userId && isValidId(data.ownerId)
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 80
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCloudLecture(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'title', 'course', 'status', 'sourceType', 'sectionMode',
+          'slideCount', 'embeddedVideoCount', 'hasAudio', 'hasSlides',
+          'importantCount', 'hasSummaries', 'hasStudyKit', 'duration',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'title', 'course', 'folderId', 'sortOrder', 'status', 'sourceType', 'sectionMode',
+          'slideCount', 'embeddedVideoCount', 'hasAudio', 'hasSlides',
+          'importantCount', 'hasSummaries', 'hasStudyKit', 'hasTranscript', 'duration',
+          'overview', 'driveAudioFileId', 'driveAudioName', 'driveSlidesFileId', 'driveSlidesName',
+          'shareId', 'createdAt', 'updatedAt'
+        ])
+        && data.ownerId is string && data.ownerId == userId && isValidId(data.ownerId)
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 120
+        && data.course is string && data.course.size() >= 1 && data.course.size() <= 80
+        && (!('folderId' in data) || data.folderId == '' || isValidId(data.folderId))
+        && (!('sortOrder' in data) || (data.sortOrder is number && data.sortOrder >= 0 && data.sortOrder <= 1000000))
+        && data.status is string && data.status in ['processing', 'done', 'failed']
+        && data.sourceType is string && data.sourceType in ['pdf', 'pptx', 'ppt', 'audio', 'video']
+        && data.sectionMode is string && data.sectionMode in ['slides', 'topics']
+        && data.slideCount is number && data.slideCount >= 0 && data.slideCount <= 600
+        && data.embeddedVideoCount is number && data.embeddedVideoCount >= 0 && data.embeddedVideoCount <= 200
+        && data.hasAudio is bool
+        && data.hasSlides is bool
+        && data.importantCount is number && data.importantCount >= 0 && data.importantCount <= 2000
+        && data.hasSummaries is bool
+        && data.hasStudyKit is bool
+        && (!('hasTranscript' in data) || data.hasTranscript is bool)
+        && data.duration is number && data.duration >= 0 && data.duration <= 43200
+        && isOptString(data, 'overview', 1200)
+        && (!('driveAudioFileId' in data) || data.driveAudioFileId == '' || isValidId(data.driveAudioFileId))
+        && isOptString(data, 'driveAudioName', 160)
+        && (!('driveSlidesFileId' in data) || data.driveSlidesFileId == '' || isValidId(data.driveSlidesFileId))
+        && isOptString(data, 'driveSlidesName', 160)
+        && (!('shareId' in data) || data.shareId == '' || isValidShareId(data.shareId))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCloudSlideSummary(data, userId) {
+      return data.keys().hasAll(['ownerId', 'slide', 'bullets', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'slide', 'title', 'takeaway', 'bullets', 'keyTerms', 'examTip', 'sourceText', 'updatedAt'])
+        && data.ownerId is string && data.ownerId == userId && isValidId(data.ownerId)
+        && data.slide is number && data.slide >= 1 && data.slide <= 600
+        && isOptString(data, 'title', 160)
+        && isOptString(data, 'takeaway', 400)
+        && isStringList(data.bullets, 8)
+        && (!('keyTerms' in data) || isStringList(data.keyTerms, 8))
+        && isOptString(data, 'examTip', 320)
+        && isOptString(data, 'sourceText', 2500)
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCloudTranscriptChunk(data, userId) {
+      return data.keys().hasAll(['ownerId', 'chunkIndex', 'segments', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'chunkIndex', 'segments', 'updatedAt'])
+        && data.ownerId is string && data.ownerId == userId && isValidId(data.ownerId)
+        && data.chunkIndex is number && data.chunkIndex >= 0 && data.chunkIndex <= 199
+        && data.segments is list && data.segments.size() <= 150 && (data.segments.size() == 0 || data.segments[0] is map)
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCloudStudyKit(data, userId) {
+      return data.keys().hasAll(['ownerId', 'quiz', 'flashcards', 'generatedAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'quiz', 'flashcards', 'generatedAt', 'updatedAt'])
+        && data.ownerId is string && data.ownerId == userId && isValidId(data.ownerId)
+        && data.quiz is list && data.quiz.size() <= 16 && (data.quiz.size() == 0 || data.quiz[0] is map)
+        && data.flashcards is list && data.flashcards.size() <= 20 && (data.flashcards.size() == 0 || data.flashcards[0] is map)
+        && data.generatedAt is string && data.generatedAt.size() <= 64
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCloudSlideNote(data, userId) {
+      return data.keys().hasAll(['ownerId', 'slide', 'text', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'slide', 'text', 'updatedAt'])
+        && data.ownerId is string && data.ownerId == userId && isValidId(data.ownerId)
+        && data.slide is number && data.slide >= 1 && data.slide <= 600
+        && data.text is string && data.text.size() <= 4000
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCloudSlideOverrides(data, userId) {
+      return data.keys().hasAll(['ownerId', 'overrides', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'overrides', 'updatedAt'])
+        && data.ownerId is string && data.ownerId == userId && isValidId(data.ownerId)
+        && data.overrides is map && data.overrides.size() <= 1000
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSharedLecture(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'lectureId', 'title', 'course', 'sectionMode',
+          'slideCount', 'duration', 'hasAudio', 'hasSlides', 'importantCount',
+          'slideSummaries', 'segments', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'lectureId', 'title', 'course', 'sectionMode',
+          'slideCount', 'duration', 'hasAudio', 'hasSlides', 'importantCount',
+          'overview', 'slideSummaries', 'segments', 'studyKit', 'createdAt', 'updatedAt'
+        ])
+        && data.ownerId is string && data.ownerId == userId && isValidId(data.ownerId)
+        && data.lectureId is string && isValidId(data.lectureId)
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 120
+        && data.course is string && data.course.size() >= 1 && data.course.size() <= 80
+        && data.sectionMode is string && data.sectionMode in ['slides', 'topics']
+        && data.slideCount is number && data.slideCount >= 0 && data.slideCount <= 600
+        && data.duration is number && data.duration >= 0 && data.duration <= 43200
+        && data.hasAudio is bool
+        && data.hasSlides is bool
+        && data.importantCount is number && data.importantCount >= 0 && data.importantCount <= 2000
+        && isOptString(data, 'overview', 1500)
+        && data.slideSummaries is list && data.slideSummaries.size() <= 250 && (data.slideSummaries.size() == 0 || data.slideSummaries[0] is map)
+        && data.segments is list && data.segments.size() <= 450 && (data.segments.size() == 0 || data.segments[0] is map)
+        && (!('studyKit' in data) || (data.studyKit is map && data.studyKit.keys().hasOnly(['quiz', 'flashcards', 'generatedAt'])))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function parentLectureOwnedBy(userId, lectureId) {
+      return exists(/databases/$(database)/documents/users/$(userId)/lectures/$(lectureId))
+        && get(/databases/$(database)/documents/users/$(userId)/lectures/$(lectureId)).data.ownerId == request.auth.uid;
+    }
+
+    // ---- Private User Profile (PII isolated, owner-only) ----
+    match /users/{userId} {
+      allow get: if isOwner(userId) && isValidId(userId);
+      allow list: if false;
+
+      allow create: if isOwner(userId)
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().email == request.auth.token.email
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isOwner(userId)
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().email == existing().email
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['preferredTheme', 'updatedAt'])
+        );
+
+      allow delete: if isOwner(userId) && isValidId(userId);
+
+      // ---- Cloud-Synced Courses ----
+      match /courses/{courseId} {
+        allow get: if isOwner(userId) && isValidId(courseId);
+        allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+
+        allow create: if isOwner(userId)
+          && isValidId(courseId)
+          && isValidCourse(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+
+        allow update: if isOwner(userId)
+          && isValidId(courseId)
+          && isValidCourse(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            incoming().diff(existing()).affectedKeys().hasOnly(['name', 'updatedAt']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['folderId', 'updatedAt']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['name', 'folderId', 'updatedAt'])
+          );
+
+        allow delete: if isOwner(userId) && isValidId(courseId);
+      }
+
+      // ---- Cloud-Synced Course Folders ----
+      match /courseFolders/{folderId} {
+        allow get: if isOwner(userId) && isValidId(folderId);
+        allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+
+        allow create: if isOwner(userId)
+          && isValidId(folderId)
+          && isValidCourseFolder(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+
+        allow update: if isOwner(userId)
+          && isValidId(folderId)
+          && isValidCourseFolder(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'updatedAt']);
+
+        allow delete: if isOwner(userId) && isValidId(folderId);
+      }
+
+      // ---- Cloud-Synced Lectures ----
+      match /lectures/{lectureId} {
+        allow get: if isOwner(userId) && isValidId(lectureId);
+        allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+
+        allow create: if isOwner(userId)
+          && isValidId(lectureId)
+          && isValidCloudLecture(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+
+        allow update: if isOwner(userId)
+          && isValidId(lectureId)
+          && isValidCloudLecture(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            incoming().diff(existing()).affectedKeys().hasOnly(['title', 'course', 'updatedAt']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['title', 'course', 'folderId', 'updatedAt']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['course', 'folderId', 'updatedAt']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['folderId', 'updatedAt']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['sortOrder', 'updatedAt']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['folderId', 'sortOrder', 'updatedAt']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'slideCount', 'embeddedVideoCount', 'hasAudio', 'hasSlides',
+              'importantCount', 'hasSummaries', 'hasStudyKit', 'hasTranscript', 'duration', 'overview', 'updatedAt'
+            ]) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['hasSummaries', 'overview', 'updatedAt']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['hasStudyKit', 'updatedAt']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['hasTranscript', 'updatedAt']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['driveAudioFileId', 'driveAudioName', 'updatedAt']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['driveAudioFileId', 'updatedAt']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['driveSlidesFileId', 'driveSlidesName', 'updatedAt']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['driveSlidesFileId', 'updatedAt']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['shareId', 'updatedAt'])
+          );
+
+        allow delete: if isOwner(userId) && isValidId(lectureId);
+
+        // ---- Slide Summaries Subcollection (Master Gate) ----
+        match /summaries/{slideId} {
+          allow get: if isOwner(userId) && isValidId(lectureId) && isValidId(slideId)
+            && parentLectureOwnedBy(userId, lectureId);
+          allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+
+          allow create: if isOwner(userId)
+            && isValidId(lectureId) && isValidId(slideId)
+            && isValidCloudSlideSummary(incoming(), userId)
+            && incoming().updatedAt == request.time
+            && parentLectureOwnedBy(userId, lectureId);
+
+          allow update: if isOwner(userId)
+            && isValidId(lectureId) && isValidId(slideId)
+            && isValidCloudSlideSummary(incoming(), userId)
+            && incoming().ownerId == existing().ownerId
+            && incoming().slide == existing().slide
+            && incoming().updatedAt == request.time
+            && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'takeaway', 'bullets', 'keyTerms', 'examTip', 'sourceText', 'updatedAt'])
+            && parentLectureOwnedBy(userId, lectureId);
+
+          allow delete: if isOwner(userId) && isValidId(lectureId) && isValidId(slideId)
+            && parentLectureOwnedBy(userId, lectureId);
+        }
+
+        // ---- Full Transcript Chunks Subcollection (Master Gate) ----
+        match /transcriptChunks/{chunkId} {
+          allow get: if isOwner(userId) && isValidId(lectureId) && isValidId(chunkId)
+            && parentLectureOwnedBy(userId, lectureId);
+          allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+
+          allow create: if isOwner(userId)
+            && isValidId(lectureId) && isValidId(chunkId)
+            && isValidCloudTranscriptChunk(incoming(), userId)
+            && incoming().updatedAt == request.time
+            && parentLectureOwnedBy(userId, lectureId);
+
+          allow update: if isOwner(userId)
+            && isValidId(lectureId) && isValidId(chunkId)
+            && isValidCloudTranscriptChunk(incoming(), userId)
+            && incoming().ownerId == existing().ownerId
+            && incoming().chunkIndex == existing().chunkIndex
+            && incoming().updatedAt == request.time
+            && incoming().diff(existing()).affectedKeys().hasOnly(['segments', 'updatedAt'])
+            && parentLectureOwnedBy(userId, lectureId);
+
+          allow delete: if isOwner(userId) && isValidId(lectureId) && isValidId(chunkId)
+            && parentLectureOwnedBy(userId, lectureId);
+        }
+
+        // ---- Study Kit Subcollection (Master Gate) ----
+        match /studyKit/{kitId} {
+          allow get: if isOwner(userId) && isValidId(lectureId) && isValidId(kitId)
+            && parentLectureOwnedBy(userId, lectureId);
+          allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+
+          allow create: if isOwner(userId)
+            && isValidId(lectureId) && isValidId(kitId)
+            && isValidCloudStudyKit(incoming(), userId)
+            && incoming().updatedAt == request.time
+            && parentLectureOwnedBy(userId, lectureId);
+
+          allow update: if isOwner(userId)
+            && isValidId(lectureId) && isValidId(kitId)
+            && isValidCloudStudyKit(incoming(), userId)
+            && incoming().ownerId == existing().ownerId
+            && incoming().updatedAt == request.time
+            && incoming().diff(existing()).affectedKeys().hasOnly(['quiz', 'flashcards', 'generatedAt', 'updatedAt'])
+            && parentLectureOwnedBy(userId, lectureId);
+
+          allow delete: if isOwner(userId) && isValidId(lectureId) && isValidId(kitId)
+            && parentLectureOwnedBy(userId, lectureId);
+        }
+
+        // ---- Personal Slide Notes Subcollection (Master Gate) ----
+        match /notes/{slideId} {
+          allow get: if isOwner(userId) && isValidId(lectureId) && isValidId(slideId)
+            && parentLectureOwnedBy(userId, lectureId);
+          allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+
+          allow create: if isOwner(userId)
+            && isValidId(lectureId) && isValidId(slideId)
+            && isValidCloudSlideNote(incoming(), userId)
+            && incoming().updatedAt == request.time
+            && parentLectureOwnedBy(userId, lectureId);
+
+          allow update: if isOwner(userId)
+            && isValidId(lectureId) && isValidId(slideId)
+            && isValidCloudSlideNote(incoming(), userId)
+            && incoming().ownerId == existing().ownerId
+            && incoming().slide == existing().slide
+            && incoming().updatedAt == request.time
+            && incoming().diff(existing()).affectedKeys().hasOnly(['text', 'updatedAt'])
+            && parentLectureOwnedBy(userId, lectureId);
+
+          allow delete: if isOwner(userId) && isValidId(lectureId) && isValidId(slideId)
+            && parentLectureOwnedBy(userId, lectureId);
+        }
+
+        // ---- Manual Segment-to-Slide Overrides Subcollection (Master Gate) ----
+        match /overrides/{overrideId} {
+          allow get: if isOwner(userId) && isValidId(lectureId) && isValidId(overrideId)
+            && parentLectureOwnedBy(userId, lectureId);
+          allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+
+          allow create: if isOwner(userId)
+            && isValidId(lectureId) && isValidId(overrideId)
+            && isValidCloudSlideOverrides(incoming(), userId)
+            && incoming().updatedAt == request.time
+            && parentLectureOwnedBy(userId, lectureId);
+
+          allow update: if isOwner(userId)
+            && isValidId(lectureId) && isValidId(overrideId)
+            && isValidCloudSlideOverrides(incoming(), userId)
+            && incoming().ownerId == existing().ownerId
+            && incoming().updatedAt == request.time
+            && incoming().diff(existing()).affectedKeys().hasOnly(['overrides', 'updatedAt'])
+            && parentLectureOwnedBy(userId, lectureId);
+
+          allow delete: if isOwner(userId) && isValidId(lectureId) && isValidId(overrideId)
+            && parentLectureOwnedBy(userId, lectureId);
+        }
+      }
+    }
+
+    // ---- Public Read-Only Shared Lecture Snapshots (No sign-in required for get; list disabled) ----
+    match /sharedLectures/{shareId} {
+      allow get: if isValidShareId(shareId);
+      allow list: if false;
+
+      allow create: if isVerifiedUser()
+        && isValidShareId(shareId)
+        && isValidSharedLecture(incoming(), request.auth.uid)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && parentLectureOwnedBy(request.auth.uid, incoming().lectureId);
+
+      allow update: if isVerifiedUser()
+        && isValidShareId(shareId)
+        && isValidSharedLecture(incoming(), request.auth.uid)
+        && existing().ownerId == request.auth.uid
+        && incoming().ownerId == existing().ownerId
+        && incoming().lectureId == existing().lectureId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'title', 'course', 'sectionMode', 'slideCount', 'duration', 'hasAudio', 'hasSlides',
+          'importantCount', 'overview', 'slideSummaries', 'segments', 'studyKit', 'updatedAt'
+        ]);
+
+      allow delete: if isVerifiedUser()
+        && isValidShareId(shareId)
+        && existing().ownerId == request.auth.uid;
+    }
+  }
+}
