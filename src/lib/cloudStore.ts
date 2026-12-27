@@ -358,10 +358,57 @@ function resolveSourceType(lec: LectureMeta | LectureDetail): 'pdf' | 'pptx' | '
   return 'audio';
 }
 
+function finiteRange(value: unknown, min: number, max: number, fallback = 0): number {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(max, Math.max(min, n));
+}
+
+function finiteIntRange(value: unknown, min: number, max: number, fallback = 0): number {
+  return Math.round(finiteRange(value, min, max, fallback));
+}
+
+function sanitizeStudyKitForCloud(studyKit: StudyKit): StudyKit {
+  const quiz = (Array.isArray(studyKit.quiz) ? studyKit.quiz : [])
+    .filter((q) => q && typeof q === 'object' && typeof q.question === 'string' && q.question.trim())
+    .slice(0, 16)
+    .map((q) => {
+      const options = (Array.isArray(q.options) ? q.options : [])
+        .map((o) => String(o || '').slice(0, 300))
+        .slice(0, 6);
+      const maxIdx = Math.max(0, options.length - 1);
+      return {
+        question: String(q.question || '').slice(0, 500),
+        options,
+        correctIndex: finiteIntRange(q.correctIndex, 0, maxIdx, 0),
+        explanation: String(q.explanation || '').slice(0, 600),
+        slide: finiteIntRange(q.slide, 1, 600, 1),
+      };
+    });
+  const flashcards = (Array.isArray(studyKit.flashcards) ? studyKit.flashcards : [])
+    .filter((f) => f && typeof f === 'object' && typeof f.front === 'string' && f.front.trim())
+    .slice(0, 20)
+    .map((f) => ({
+      front: String(f.front || '').slice(0, 400),
+      back: String(f.back || '').slice(0, 800),
+      slide: finiteIntRange(f.slide, 1, 600, 1),
+    }));
+  return {
+    quiz,
+    flashcards,
+    generatedAt: String(studyKit.generatedAt || new Date().toISOString()).slice(0, 64),
+  };
+}
+
 export interface CloudLectureSyncResult {
   segmentsSaved: number;
   summariesSaved: number;
+  summariesFailed: number;
   slideTextsSaved: number;
+  notesSaved: number;
+  studyKitSaved: boolean;
+  verified: boolean;
+  warnings: string[];
 }
 
 export async function saveCloudLecture(
@@ -372,41 +419,87 @@ export async function saveCloudLecture(
   const path = `users/${uid}/lectures/${lecId}`;
   const ref = doc(db, 'users', uid, 'lectures', lecId);
   const result = lec.result;
+  const warnings: string[] = [];
+
+  const cleanTitle = (lec.title || 'محاضرة بدون عنوان').trim().slice(0, 120) || 'محاضرة بدون عنوان';
+  const cleanCourse = (lec.course || 'عام').trim().slice(0, 80) || 'عام';
+  const cleanOverview =
+    typeof result?.overview === 'string' && result.overview.trim()
+      ? result.overview.trim().slice(0, 1200)
+      : '';
+
+  const assetTextMap = new Map<number, string>();
+  for (const asset of result?.slideAssets || []) {
+    const txt = String(asset.text || '').trim();
+    const sNum = finiteIntRange(asset.slide, 1, 600, 0);
+    if (sNum >= 1 && txt) {
+      assetTextMap.set(sNum, txt.slice(0, 2400));
+    }
+  }
+  const existingSummaries = Array.isArray(result?.slideSummaries) ? result.slideSummaries : [];
+  const seenSlides = new Set<number>();
+  const summariesToSave: SlideSummary[] = [];
+  for (const s of existingSummaries) {
+    if (!s || typeof s !== 'object') continue;
+    const slideNum = finiteIntRange(s.slide, 1, 600, 0);
+    if (slideNum < 1) continue;
+    seenSlides.add(slideNum);
+    const srcTxt = s.sourceText || assetTextMap.get(slideNum);
+    summariesToSave.push(
+      srcTxt ? { ...s, slide: slideNum, sourceText: String(srcTxt).slice(0, 2400) } : { ...s, slide: slideNum }
+    );
+  }
+  for (const [slideNum, srcTxt] of assetTextMap.entries()) {
+    if (!seenSlides.has(slideNum)) {
+      summariesToSave.push({ slide: slideNum, bullets: [], sourceText: srcTxt });
+    }
+  }
+
+  const maxSummarySlide = summariesToSave.reduce((m, s) => Math.max(m, s.slide || 0), 0);
+  const maxSegSlide = (result?.segments || []).reduce(
+    (m, s) => Math.max(m, finiteIntRange(s?.slide, 0, 600, 0)),
+    0
+  );
+  const rawSlideCount = finiteIntRange(result?.slideCount ?? lec.slideCount ?? 0, 0, 600, 0);
+  const safeSlideCount = Math.min(600, Math.max(rawSlideCount, maxSummarySlide, maxSegSlide));
 
   const hasTranscript = Boolean((result?.segments?.length || 0) > 0 || lec.hasTranscript);
+  const intendedHasSummaries = Boolean(
+    summariesToSave.some((s) => (s.bullets?.length || 0) > 0 || Boolean(s.title) || Boolean(s.takeaway)) ||
+      lec.hasSummaries
+  );
+  const hasStudyKitPayload = Boolean(
+    result?.studyKit &&
+      ((result.studyKit.quiz?.length || 0) > 0 || (result.studyKit.flashcards?.length || 0) > 0)
+  );
   const payloadBase = {
-    title: (lec.title || 'محاضرة بدون عنوان').trim().slice(0, 120),
-    course: (lec.course || 'عام').trim().slice(0, 80),
+    title: cleanTitle,
+    course: cleanCourse,
     status: lec.status,
     sourceType: resolveSourceType(lec),
     sectionMode: result?.sectionMode || lec.sectionMode || 'slides',
-    slideCount: Math.min(600, Math.max(0, Number(result?.slideCount ?? lec.slideCount ?? 0))),
-    embeddedVideoCount: Math.min(
+    slideCount: safeSlideCount,
+    embeddedVideoCount: finiteIntRange(
+      result?.embeddedVideoCount ?? lec.embeddedVideoCount ?? 0,
+      0,
       200,
-      Math.max(0, Number(result?.embeddedVideoCount ?? lec.embeddedVideoCount ?? 0))
+      0
     ),
     hasAudio: Boolean(result?.hasAudio ?? lec.hasAudio ?? true),
     hasSlides: Boolean(result?.hasSlides ?? lec.hasSlides ?? false),
-    importantCount: Math.min(
+    importantCount: finiteIntRange(
+      result?.segments
+        ? result.segments.filter((s) => s.important).length
+        : lec.importantCount ?? 0,
+      0,
       2000,
-      Math.max(
-        0,
-        Number(
-          result?.segments
-            ? result.segments.filter((s) => s.important).length
-            : lec.importantCount ?? 0
-        )
-      )
+      0
     ),
-    hasSummaries: Boolean((result?.slideSummaries?.length || 0) > 0 || lec.hasSummaries),
-    hasStudyKit: Boolean(
-      (result?.studyKit &&
-        (result.studyKit.quiz.length > 0 || result.studyKit.flashcards.length > 0)) ||
-        lec.hasStudyKit
-    ),
+    hasSummaries: intendedHasSummaries,
+    hasStudyKit: Boolean(hasStudyKitPayload || lec.hasStudyKit),
     hasTranscript,
-    duration: Math.min(43200, Math.max(0, Number(result?.duration ?? 0))),
-    ...(result?.overview ? { overview: result.overview.slice(0, 1200) } : {}),
+    duration: finiteRange(result?.duration ?? 0, 0, 43200, 0),
+    ...(cleanOverview ? { overview: cleanOverview } : {}),
   };
 
   try {
@@ -419,6 +512,25 @@ export async function saveCloudLecture(
         updatedAt: serverTimestamp(),
       });
     } else {
+      const existingData = snap.data() as Record<string, unknown>;
+      const existingTitle = String(existingData.title || '').trim();
+      const existingCourse = String(existingData.course || '').trim();
+
+      // Update title/course separately so it matches Firestore rules affectedKeys() allowlist.
+      const shouldUpdateTitle =
+        Boolean(cleanTitle) &&
+        cleanTitle !== 'محاضرة بدون عنوان' &&
+        (existingTitle === '' || existingTitle === 'محاضرة بدون عنوان' || existingTitle === 'محاضرة');
+      const shouldUpdateCourse =
+        Boolean(cleanCourse) && existingCourse === '' && cleanCourse !== existingCourse;
+      if (shouldUpdateTitle || shouldUpdateCourse) {
+        await updateDoc(ref, {
+          title: shouldUpdateTitle ? cleanTitle : existingTitle || cleanTitle,
+          course: shouldUpdateCourse ? cleanCourse : existingCourse || cleanCourse,
+          updatedAt: serverTimestamp(),
+        }).catch(() => {});
+      }
+
       await updateDoc(ref, {
         status: payloadBase.status,
         slideCount: payloadBase.slideCount,
@@ -435,32 +547,21 @@ export async function saveCloudLecture(
       });
     }
 
-    // Write summaries subcollection (parent doc already exists -> Master Gate passes)
-    // Merge extracted plain slide sourceText when available so slide text survives even without PDF/Drive.
-    const assetTextMap = new Map<number, string>();
-    for (const asset of result?.slideAssets || []) {
-      const txt = String(asset.text || '').trim();
-      if (asset.slide >= 1 && txt) {
-        assetTextMap.set(Math.round(asset.slide), txt.slice(0, 2400));
-      }
-    }
-    const existingSummaries = result?.slideSummaries || [];
-    const seenSlides = new Set(existingSummaries.map((s) => Math.round(s.slide)));
-    const summariesToSave: SlideSummary[] = existingSummaries.map((s) => {
-      const slideNum = Math.round(s.slide);
-      const srcTxt = s.sourceText || assetTextMap.get(slideNum);
-      return srcTxt ? { ...s, sourceText: srcTxt.slice(0, 2400) } : s;
-    });
-    for (const [slideNum, srcTxt] of assetTextMap.entries()) {
-      if (!seenSlides.has(slideNum)) {
-        summariesToSave.push({ slide: slideNum, bullets: [], sourceText: srcTxt });
-      }
-    }
+    // Write summaries subcollection with per-doc fallback so one bad slide never drops the whole batch.
+    let summariesSaved = 0;
+    let summariesFailed = 0;
+    let slideTextsSaved = 0;
     if (summariesToSave.length > 0) {
-      await saveCloudSummaries(uid, lecId, summariesToSave);
+      const sumRes = await saveCloudSummaries(uid, lecId, summariesToSave);
+      summariesSaved = sumRes.saved;
+      summariesFailed = sumRes.failed;
+      slideTextsSaved = summariesToSave.filter((s) => Boolean(s.sourceText)).length;
+      if (summariesFailed > 0) {
+        warnings.push(`تعذّر حفظ ${summariesFailed} سلايد من الملخص.`);
+      }
     }
 
-    // Write full transcript segments into chunked subcollection so restarts never lose the transcript.
+    // Write full transcript segments into chunked subcollection AND remove stale leftover chunks.
     let segmentsSaved = 0;
     if (result?.segments && result.segments.length > 0) {
       await saveCloudTranscriptChunks(uid, lecId, result.segments);
@@ -468,14 +569,48 @@ export async function saveCloudLecture(
     }
 
     // Write studyKit subcollection if present
-    if (result?.studyKit && (result.studyKit.quiz.length || result.studyKit.flashcards.length)) {
+    let studyKitSaved = false;
+    if (hasStudyKitPayload && result?.studyKit) {
       await saveCloudStudyKit(uid, lecId, result.studyKit);
+      studyKitSaved = true;
     }
+
+    // Persist any slide notes attached to the server lecture so restarts never drop notes.
+    let notesSaved = 0;
+    const noteEntries = Object.entries(result?.slideNotes || {}).filter(
+      ([k, v]) => /^\d+$/.test(k) && typeof v === 'string' && v.trim().length > 0
+    );
+    for (const [k, text] of noteEntries) {
+      try {
+        await saveCloudSlideNote(uid, lecId, Number(k), text);
+        notesSaved += 1;
+      } catch {
+        warnings.push(`تعذّر حفظ ملاحظة سلايد ${k}.`);
+      }
+    }
+
+    // Read-back verification of parent lecture flags so UI never reports false "saved".
+    const verifySnap = await getDoc(ref).catch(() => null);
+    const verifiedData = verifySnap?.exists()
+      ? (verifySnap.data() as Record<string, unknown>)
+      : null;
+    const verified = Boolean(
+      verifiedData &&
+        summariesFailed === 0 &&
+        warnings.length === 0 &&
+        (!result?.segments?.length || Boolean(verifiedData.hasTranscript)) &&
+        (!hasStudyKitPayload || Boolean(verifiedData.hasStudyKit))
+    );
 
     return {
       segmentsSaved,
-      summariesSaved: summariesToSave.filter((s) => s.bullets.length > 0 || Boolean(s.title) || Boolean(s.takeaway)).length,
-      slideTextsSaved: summariesToSave.filter((s) => Boolean(s.sourceText)).length,
+      summariesSaved,
+      summariesFailed,
+      slideTextsSaved,
+      notesSaved,
+      studyKitSaved,
+      verified,
+      warnings,
     };
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
@@ -541,6 +676,64 @@ export async function saveCloudLectureOrder(
     }
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+/**
+ * Create a minimal valid lecture document in Firestore right at upload time (if it doesn't exist yet)
+ * so Drive file IDs can be recorded and read back immediately without waiting for server processing.
+ */
+export async function ensureCloudLectureDoc(
+  uid: string,
+  lec: {
+    id: string;
+    title: string;
+    course?: string;
+    status?: LectureMeta['status'];
+    slidesSourceType?: LectureMeta['slidesSourceType'];
+    sectionMode?: LectureMeta['sectionMode'];
+    slideCount?: number;
+    hasAudio: boolean;
+    hasSlides: boolean;
+  }
+): Promise<void> {
+  const lecId = safeDocId(lec.id);
+  const path = `users/${uid}/lectures/${lecId}`;
+  const ref = doc(db, 'users', uid, 'lectures', lecId);
+  try {
+    const snap = await getDoc(ref);
+    if (snap.exists()) return;
+    const sourceType: 'pdf' | 'pptx' | 'ppt' | 'audio' | 'video' =
+      lec.slidesSourceType === 'pptx'
+        ? 'pptx'
+        : lec.slidesSourceType === 'ppt'
+        ? 'ppt'
+        : lec.slidesSourceType === 'video'
+        ? 'video'
+        : lec.hasSlides
+        ? 'pdf'
+        : 'audio';
+    await setDoc(ref, {
+      ownerId: uid,
+      title: (lec.title || 'محاضرة بدون عنوان').trim().slice(0, 120),
+      course: (lec.course || 'عام').trim().slice(0, 80),
+      status: lec.status || 'processing',
+      sourceType,
+      sectionMode: lec.sectionMode || (lec.hasSlides ? 'slides' : 'topics'),
+      slideCount: Math.min(600, Math.max(0, Number(lec.slideCount || 0))),
+      embeddedVideoCount: 0,
+      hasAudio: Boolean(lec.hasAudio),
+      hasSlides: Boolean(lec.hasSlides),
+      importantCount: 0,
+      hasSummaries: false,
+      hasStudyKit: false,
+      hasTranscript: false,
+      duration: 0,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
   }
 }
 
@@ -682,10 +875,30 @@ export async function saveCloudTranscriptChunks(
       await batch.commit();
     }
 
+    // Clean up any stale trailing chunks from a previous larger save so ghost segments never reappear.
+    const existingChunks = await getDocs(
+      query(
+        collection(db, 'users', uid, 'lectures', lecId, 'transcriptChunks'),
+        where('ownerId', '==', uid),
+        limit(200)
+      )
+    ).catch(() => null);
+    if (existingChunks) {
+      const keepIds = new Set(batchWrites.map((b) => b.id));
+      const stale = existingChunks.docs.filter((d) => !keepIds.has(d.id));
+      for (let i = 0; i < stale.length; i += 100) {
+        const delBatch = writeBatch(db);
+        for (const sd of stale.slice(i, i + 100)) {
+          delBatch.delete(sd.ref);
+        }
+        await delBatch.commit().catch(() => {});
+      }
+    }
+
     await updateDoc(doc(db, 'users', uid, 'lectures', lecId), {
       hasTranscript: true,
       updatedAt: serverTimestamp(),
-    }).catch(() => {});
+    });
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, basePath);
   }
@@ -733,44 +946,79 @@ export async function saveCloudSummaries(
   lectureId: string,
   summaries: SlideSummary[],
   overview?: string
-): Promise<void> {
+): Promise<{ saved: number; failed: number }> {
   const lecId = safeDocId(lectureId);
   const basePath = `users/${uid}/lectures/${lecId}/summaries`;
+  let saved = 0;
+  let failed = 0;
   try {
-    // Chunk batches safely under Firestore's 500-op limit
-    for (let i = 0; i < summaries.length; i += 200) {
-      const batch = writeBatch(db);
-      for (const s of summaries.slice(i, i + 200)) {
-        const slideDocId = `s_${Math.max(1, Math.min(600, Math.round(s.slide)))}`;
-        const ref = doc(db, 'users', uid, 'lectures', lecId, 'summaries', slideDocId);
-        const cleanBullets = (s.bullets || []).map((b) => String(b || '').slice(0, 600)).slice(0, 8);
-        const cleanTerms = (s.keyTerms || []).map((t) => String(t || '').slice(0, 80)).slice(0, 8);
-        batch.set(
-          ref,
-          {
+    const cleanItems = summaries
+      .filter((s) => s && typeof s === 'object')
+      .map((s) => {
+        const slideNum = finiteIntRange(s.slide, 1, 600, 0);
+        if (slideNum < 1) return null;
+        const cleanBullets = (Array.isArray(s.bullets) ? s.bullets : [])
+          .map((b) => String(b || '').trim().slice(0, 600))
+          .filter(Boolean)
+          .slice(0, 8);
+        const cleanTerms = (Array.isArray(s.keyTerms) ? s.keyTerms : [])
+          .map((t) => String(t || '').trim().slice(0, 80))
+          .filter(Boolean)
+          .slice(0, 8);
+        return {
+          slideDocId: `s_${slideNum}`,
+          slideNum,
+          payload: {
             ownerId: uid,
-            slide: Math.max(1, Math.min(600, Math.round(s.slide))),
-            ...(s.title ? { title: String(s.title).slice(0, 160) } : {}),
-            ...(s.takeaway ? { takeaway: String(s.takeaway).slice(0, 400) } : {}),
+            slide: slideNum,
+            ...(s.title ? { title: String(s.title).trim().slice(0, 160) } : {}),
+            ...(s.takeaway ? { takeaway: String(s.takeaway).trim().slice(0, 400) } : {}),
             bullets: cleanBullets,
             ...(cleanTerms.length ? { keyTerms: cleanTerms } : {}),
-            ...(s.examTip ? { examTip: String(s.examTip).slice(0, 320) } : {}),
+            ...(s.examTip ? { examTip: String(s.examTip).trim().slice(0, 320) } : {}),
             ...(s.sourceText ? { sourceText: String(s.sourceText).slice(0, 2400) } : {}),
             updatedAt: serverTimestamp(),
           },
-          { merge: true }
-        );
+          countsAsSummary:
+            cleanBullets.length > 0 || Boolean(String(s.title || '').trim()) || Boolean(String(s.takeaway || '').trim()),
+        };
+      })
+      .filter((item): item is NonNullable<typeof item> => item !== null);
+
+    // Chunk batches safely under Firestore's 500-op limit; fall back per-doc if a batch fails
+    // so one invalid slide can never silently drop all other slides in the lecture.
+    for (let i = 0; i < cleanItems.length; i += 100) {
+      const slice = cleanItems.slice(i, i + 100);
+      try {
+        const batch = writeBatch(db);
+        for (const item of slice) {
+          const ref = doc(db, 'users', uid, 'lectures', lecId, 'summaries', item.slideDocId);
+          batch.set(ref, item.payload, { merge: true });
+        }
+        await batch.commit();
+        saved += slice.filter((x) => x.countsAsSummary).length;
+      } catch {
+        for (const item of slice) {
+          try {
+            const ref = doc(db, 'users', uid, 'lectures', lecId, 'summaries', item.slideDocId);
+            await setDoc(ref, item.payload, { merge: true });
+            if (item.countsAsSummary) saved += 1;
+          } catch {
+            failed += 1;
+          }
+        }
       }
-      await batch.commit();
     }
 
     if (overview !== undefined) {
+      const cleanOverview = String(overview || '').trim().slice(0, 1200);
       await updateDoc(doc(db, 'users', uid, 'lectures', lecId), {
-        hasSummaries: summaries.length > 0,
-        ...(overview ? { overview: overview.slice(0, 1200) } : {}),
+        hasSummaries: saved > 0 || cleanItems.some((x) => x.countsAsSummary),
+        ...(cleanOverview ? { overview: cleanOverview } : {}),
         updatedAt: serverTimestamp(),
       });
     }
+    return { saved, failed };
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, basePath);
   }
@@ -783,16 +1031,17 @@ export async function saveCloudStudyKit(
 ): Promise<void> {
   const lecId = safeDocId(lectureId);
   const path = `users/${uid}/lectures/${lecId}/studyKit/main`;
+  const cleanKit = sanitizeStudyKitForCloud(studyKit);
   try {
     await setDoc(doc(db, 'users', uid, 'lectures', lecId, 'studyKit', 'main'), {
       ownerId: uid,
-      quiz: (studyKit.quiz || []).slice(0, 16),
-      flashcards: (studyKit.flashcards || []).slice(0, 20),
-      generatedAt: (studyKit.generatedAt || new Date().toISOString()).slice(0, 64),
+      quiz: cleanKit.quiz,
+      flashcards: cleanKit.flashcards,
+      generatedAt: cleanKit.generatedAt,
       updatedAt: serverTimestamp(),
     });
     await updateDoc(doc(db, 'users', uid, 'lectures', lecId), {
-      hasStudyKit: studyKit.quiz.length > 0 || studyKit.flashcards.length > 0,
+      hasStudyKit: cleanKit.quiz.length > 0 || cleanKit.flashcards.length > 0,
       updatedAt: serverTimestamp(),
     });
   } catch (error) {
@@ -894,6 +1143,7 @@ export async function getCloudLectureDetail(
     if (!snap.exists()) return null;
     const data = snap.data() as Record<string, unknown>;
 
+    let transcriptLoadError = '';
     const [sumSnap, kitSnap, segments] = await Promise.all([
       getDocs(
         query(
@@ -903,7 +1153,10 @@ export async function getCloudLectureDetail(
         )
       ),
       getDoc(doc(db, 'users', uid, 'lectures', lecId, 'studyKit', 'main')),
-      loadCloudTranscriptChunks(uid, lecId).catch(() => [] as AnalyzedSegment[]),
+      loadCloudTranscriptChunks(uid, lecId).catch((err) => {
+        transcriptLoadError = err instanceof Error ? err.message : 'تعذّر تحميل التفريغ من السحابة.';
+        return [] as AnalyzedSegment[];
+      }),
     ]);
 
     const rawDocs = sumSnap.docs
@@ -930,9 +1183,19 @@ export async function getCloudLectureDetail(
         externalLinks: [],
       }));
 
+    const maxSumSlide = slideSummaries.reduce((m, s) => Math.max(m, Number(s.slide || 0)), 0);
+    const maxSegSlide = segments.reduce((m, s) => Math.max(m, Number(s.slide || 0)), 0);
+    const resolvedSlideCount = Math.max(1, Number(data.slideCount || 0), maxSumSlide, maxSegSlide);
+
     const studyKit = kitSnap.exists() ? (kitSnap.data() as StudyKit) : undefined;
     const sourceType = String(data.sourceType || 'pdf');
     const createdAtTs = data.createdAt as { toDate?: () => Date } | undefined;
+    const cloudWarnings: string[] = [];
+    if (transcriptLoadError) {
+      cloudWarnings.push('تعذّر تحميل التفريغ من السحابة — جرّب إعادة تحميل الصفحة.');
+    } else if (Boolean(data.hasTranscript) && segments.length === 0) {
+      cloudWarnings.push('التفريغ مسجّل على السحابة لكن فقراته مش موجودة بالكامل — قد يكون انقطع الحفظ.');
+    }
 
     return {
       id: lecId,
@@ -948,13 +1211,16 @@ export async function getCloudLectureDetail(
       ...(sourceType === 'pptx' || sourceType === 'ppt' || sourceType === 'video'
         ? { slidesSourceType: sourceType }
         : {}),
-      slideCount: Number(data.slideCount || 0),
+      slideCount: resolvedSlideCount,
       embeddedVideoCount: Number(data.embeddedVideoCount || 0),
       hasAudio: Boolean(data.hasAudio),
       hasSlides: Boolean(data.hasSlides),
-      importantCount: Number(data.importantCount || 0),
+      importantCount:
+        segments.length > 0
+          ? segments.filter((s) => s.important).length
+          : Number(data.importantCount || 0),
       hasSummaries: slideSummaries.some((s) => s.bullets.length > 0 || Boolean(s.title) || Boolean(s.takeaway)),
-      hasStudyKit: Boolean(studyKit),
+      hasStudyKit: Boolean(studyKit && ((studyKit.quiz?.length || 0) > 0 || (studyKit.flashcards?.length || 0) > 0)),
       hasTranscript: segments.length > 0 || Boolean(data.hasTranscript),
       ...(typeof data.driveAudioFileId === 'string' && data.driveAudioFileId
         ? { driveAudioFileId: data.driveAudioFileId }
@@ -975,7 +1241,7 @@ export async function getCloudLectureDetail(
       fromCloud: true,
       result: {
         duration: Number(data.duration || 0),
-        slideCount: Math.max(1, Number(data.slideCount || 1)),
+        slideCount: resolvedSlideCount,
         sectionMode: (data.sectionMode as LectureMeta['sectionMode']) || 'slides',
         ...(sourceType === 'pptx' || sourceType === 'ppt' || sourceType === 'video'
           ? { slidesSourceType: sourceType }
@@ -984,6 +1250,7 @@ export async function getCloudLectureDetail(
         hasAudio: Boolean(data.hasAudio),
         hasSlides: Boolean(data.hasSlides),
         ...(data.overview ? { overview: String(data.overview) } : {}),
+        ...(cloudWarnings.length > 0 ? { warnings: cloudWarnings } : {}),
         ...(reconstructedAssets.length > 0 ? { slideAssets: reconstructedAssets } : {}),
         segments,
         slideSummaries,
@@ -1162,6 +1429,81 @@ export async function loadCloudImportantOverrides(
   }
 }
 
+// Encodes "studied" (ذاكرتها) state as numeric flag (1 = studied) inside overrides/studied
+// so it reuses the existing hardened overrides/{overrideId} Firestore security rule.
+export async function saveCloudStudiedOverrides(
+  uid: string,
+  lectureId: string,
+  overrides: Record<string, number>
+): Promise<void> {
+  const lecId = safeDocId(lectureId);
+  const path = `users/${uid}/lectures/${lecId}/overrides/studied`;
+  const clean: Record<string, number> = {};
+  for (const [k, v] of Object.entries(overrides).slice(0, 1000)) {
+    const num = Math.round(Number(v));
+    if (/^\d+$/.test(k) && num === 1) {
+      clean[k] = 1;
+    }
+  }
+  try {
+    const ref = doc(db, 'users', uid, 'lectures', lecId, 'overrides', 'studied');
+    if (Object.keys(clean).length === 0) {
+      await deleteDoc(ref).catch(() => {});
+      return;
+    }
+    await setDoc(ref, {
+      ownerId: uid,
+      overrides: clean,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function loadCloudStudiedOverrides(
+  uid: string,
+  lectureId: string
+): Promise<Record<string, number>> {
+  const lecId = safeDocId(lectureId);
+  const path = `users/${uid}/lectures/${lecId}/overrides/studied`;
+  try {
+    const snap = await getDoc(doc(db, 'users', uid, 'lectures', lecId, 'overrides', 'studied'));
+    if (!snap.exists()) return {};
+    const data = snap.data() as { overrides?: Record<string, unknown> };
+    const out: Record<string, number> = {};
+    if (data.overrides && typeof data.overrides === 'object') {
+      for (const [k, v] of Object.entries(data.overrides)) {
+        const num = Math.round(Number(v));
+        if (/^\d+$/.test(k) && num === 1) {
+          out[k] = 1;
+        }
+      }
+    }
+    return out;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, path);
+  }
+}
+
+export async function updateCloudLectureImportantCount(
+  uid: string,
+  lectureId: string,
+  count: number
+): Promise<void> {
+  const lecId = safeDocId(lectureId);
+  const path = `users/${uid}/lectures/${lecId}`;
+  const cleanCount = Math.max(0, Math.min(2000, Math.round(count)));
+  try {
+    await updateDoc(doc(db, 'users', uid, 'lectures', lecId), {
+      importantCount: cleanCount,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
 export async function deleteCloudLecture(uid: string, lectureId: string): Promise<void> {
   const lecId = safeDocId(lectureId);
   const path = `users/${uid}/lectures/${lecId}`;
@@ -1215,6 +1557,7 @@ export async function deleteCloudLecture(uid: string, lectureId: string): Promis
     await deleteDoc(doc(db, 'users', uid, 'lectures', lecId, 'studyKit', 'main')).catch(() => {});
     await deleteDoc(doc(db, 'users', uid, 'lectures', lecId, 'overrides', 'main')).catch(() => {});
     await deleteDoc(doc(db, 'users', uid, 'lectures', lecId, 'overrides', 'important')).catch(() => {});
+    await deleteDoc(doc(db, 'users', uid, 'lectures', lecId, 'overrides', 'studied')).catch(() => {});
     await deleteDoc(doc(db, 'users', uid, 'lectures', lecId));
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);
@@ -1245,7 +1588,8 @@ export async function saveCloudLectureShareId(
 export async function saveSharedLectureToCloud(
   uid: string,
   shareId: string,
-  lecture: LectureDetail
+  lecture: LectureDetail,
+  opts?: { includeNotes?: boolean; slideNotes?: Record<string, string> }
 ): Promise<void> {
   if (!/^[a-zA-Z0-9_\-]{20,64}$/.test(shareId)) {
     throw new Error('Invalid share ID');
@@ -1262,6 +1606,7 @@ export async function saveSharedLectureToCloud(
       ? { keyTerms: s.keyTerms.slice(0, 8).map((t) => String(t || '').slice(0, 80)) }
       : {}),
     ...(s.examTip ? { examTip: String(s.examTip).slice(0, 320) } : {}),
+    ...(s.sourceText ? { sourceText: String(s.sourceText).slice(0, 1800) } : {}),
   }));
   const segments = (res?.segments || []).slice(0, 450).map((seg) => ({
     start: Number(seg.start || 0),
@@ -1272,6 +1617,33 @@ export async function saveSharedLectureToCloud(
     ...(seg.why ? { why: String(seg.why).slice(0, 200) } : {}),
     ...(seg.pauseBefore ? { pauseBefore: Number(seg.pauseBefore) } : {}),
   }));
+  const slideAssets = (res?.slideAssets || []).slice(0, 250).map((a) => ({
+    slide: Math.max(1, Math.min(600, Math.round(Number(a.slide || 1)))),
+    ...(a.title ? { title: String(a.title).slice(0, 160) } : {}),
+    text: String(a.text || '').slice(0, 1800),
+    ...(a.notes ? { notes: String(a.notes).slice(0, 800) } : {}),
+    media: [],
+    externalLinks: Array.isArray(a.externalLinks)
+      ? a.externalLinks
+          .slice(0, 8)
+          .filter((l) => l && typeof l.url === 'string' && /^https?:\/\//i.test(l.url))
+          .map((l) => ({
+            url: String(l.url).slice(0, 300),
+            label: String(l.label || l.url).slice(0, 120),
+          }))
+      : [],
+  }));
+
+  const rawNotes = opts?.includeNotes ? (opts.slideNotes || res?.slideNotes || {}) : {};
+  const slideNotes: Record<string, string> = {};
+  if (opts?.includeNotes) {
+    for (const [k, v] of Object.entries(rawNotes).slice(0, 250)) {
+      if (/^\d+$/.test(k) && typeof v === 'string' && v.trim()) {
+        slideNotes[k] = v.slice(0, 2000);
+      }
+    }
+  }
+
   const studyKit =
     res?.studyKit && (res.studyKit.quiz.length > 0 || res.studyKit.flashcards.length > 0)
       ? {
@@ -1281,12 +1653,16 @@ export async function saveSharedLectureToCloud(
         }
       : undefined;
 
+  const srcType = res?.slidesSourceType || lecture.slidesSourceType;
   const payload = {
     ownerId: uid,
     lectureId: lecId,
     title: (lecture.title || 'محاضرة').trim().slice(0, 120),
     course: (lecture.course || 'عام').trim().slice(0, 80),
     sectionMode: (res?.sectionMode || lecture.sectionMode || 'slides') as 'slides' | 'topics',
+    ...(srcType === 'pdf' || srcType === 'pptx' || srcType === 'ppt' || srcType === 'video'
+      ? { slidesSourceType: srcType }
+      : {}),
     slideCount: Math.min(600, Math.max(0, Number(res?.slideCount ?? lecture.slideCount ?? 0))),
     duration: Math.min(43200, Math.max(0, Number(res?.duration ?? 0))),
     hasAudio: Boolean(res?.hasAudio ?? lecture.hasAudio ?? false),
@@ -1305,6 +1681,8 @@ export async function saveSharedLectureToCloud(
     ...(res?.overview ? { overview: String(res.overview).slice(0, 1500) } : {}),
     slideSummaries,
     segments,
+    ...(slideAssets.length > 0 ? { slideAssets } : {}),
+    ...(Object.keys(slideNotes).length > 0 ? { slideNotes } : {}),
     ...(studyKit ? { studyKit } : {}),
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
@@ -1318,6 +1696,7 @@ export async function saveSharedLectureToCloud(
         title: payload.title,
         course: payload.course,
         sectionMode: payload.sectionMode,
+        ...(payload.slidesSourceType ? { slidesSourceType: payload.slidesSourceType } : {}),
         slideCount: payload.slideCount,
         duration: payload.duration,
         hasAudio: payload.hasAudio,
@@ -1326,6 +1705,8 @@ export async function saveSharedLectureToCloud(
         ...(payload.overview ? { overview: payload.overview } : {}),
         slideSummaries: payload.slideSummaries,
         segments: payload.segments,
+        ...(payload.slideAssets ? { slideAssets: payload.slideAssets } : {}),
+        slideNotes: Object.keys(slideNotes).length > 0 ? slideNotes : {},
         ...(payload.studyKit ? { studyKit: payload.studyKit } : {}),
         updatedAt: serverTimestamp(),
       });
@@ -1349,11 +1730,15 @@ export async function getSharedLectureFromCloud(
     const d = snap.data() as Record<string, unknown>;
     const createdAtTs = d.createdAt as { toDate?: () => Date } | undefined;
     const updatedAtTs = d.updatedAt as { toDate?: () => Date } | undefined;
+    const srcType = String(d.slidesSourceType || '');
     return {
       shareId,
       title: String(d.title || 'محاضرة'),
       course: String(d.course || 'عام'),
       sectionMode: d.sectionMode === 'topics' ? 'topics' : 'slides',
+      ...(srcType === 'pdf' || srcType === 'pptx' || srcType === 'ppt' || srcType === 'video'
+        ? { slidesSourceType: srcType }
+        : {}),
       slideCount: Number(d.slideCount || 0),
       duration: Number(d.duration || 0),
       hasAudio: Boolean(d.hasAudio),
@@ -1364,6 +1749,12 @@ export async function getSharedLectureFromCloud(
       segments: Array.isArray(d.segments)
         ? (d.segments as SharedLecturePayload['segments'])
         : [],
+      ...(Array.isArray(d.slideAssets) && d.slideAssets.length > 0
+        ? { slideAssets: d.slideAssets as PptSlideAsset[] }
+        : {}),
+      ...(d.slideNotes && typeof d.slideNotes === 'object' && Object.keys(d.slideNotes as object).length > 0
+        ? { slideNotes: d.slideNotes as Record<string, string> }
+        : {}),
       ...(d.studyKit && typeof d.studyKit === 'object'
         ? { studyKit: d.studyKit as StudyKit }
         : {}),
@@ -1386,5 +1777,113 @@ export async function deleteSharedLectureFromCloud(
     await saveCloudLectureShareId(uid, lectureId, '').catch(() => {});
   } catch {
     // Non-fatal revoke cleanup
+  }
+}
+
+export interface PriorityBoardState {
+  pool: string[];
+  c1: string[];
+  c2: string[];
+  c3: string[];
+}
+
+export function stablePriorityBoardId(courseName: string): string {
+  const clean = (courseName || 'عام').trim().toLowerCase();
+  let hash = 2166136261;
+  for (let i = 0; i < clean.length; i++) {
+    hash ^= clean.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return `board_${(hash >>> 0).toString(16)}`;
+}
+
+function sanitizeIdList(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const id = item.trim();
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    out.push(id.slice(0, 128));
+    if (out.length >= 250) break;
+  }
+  return out;
+}
+
+export async function loadCloudPriorityBoard(
+  uid: string,
+  courseName: string
+): Promise<PriorityBoardState | null> {
+  const boardId = stablePriorityBoardId(courseName);
+  const path = `users/${uid}/priorityBoards/${boardId}`;
+  try {
+    const snap = await getDoc(doc(db, 'users', uid, 'priorityBoards', boardId));
+    if (!snap.exists()) return null;
+    const data = snap.data() as Record<string, unknown>;
+    return {
+      pool: sanitizeIdList(data.pool),
+      c1: sanitizeIdList(data.c1),
+      c2: sanitizeIdList(data.c2),
+      c3: sanitizeIdList(data.c3),
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, path);
+  }
+}
+
+export async function saveCloudPriorityBoard(
+  uid: string,
+  courseName: string,
+  state: PriorityBoardState
+): Promise<void> {
+  const cleanCourse = (courseName || 'عام').trim().slice(0, 80) || 'عام';
+  const boardId = stablePriorityBoardId(cleanCourse);
+  const path = `users/${uid}/priorityBoards/${boardId}`;
+  const ref = doc(db, 'users', uid, 'priorityBoards', boardId);
+  const payload = {
+    ownerId: uid,
+    courseName: cleanCourse,
+    pool: sanitizeIdList(state.pool),
+    c1: sanitizeIdList(state.c1),
+    c2: sanitizeIdList(state.c2),
+    c3: sanitizeIdList(state.c3),
+    updatedAt: serverTimestamp(),
+  };
+  try {
+    const snap = await getDoc(ref);
+    if (!snap.exists()) {
+      await setDoc(ref, payload);
+    } else {
+      await updateDoc(ref, {
+        courseName: payload.courseName,
+        pool: payload.pool,
+        c1: payload.c1,
+        c2: payload.c2,
+        c3: payload.c3,
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function migrateCloudPriorityBoard(
+  uid: string,
+  oldCourseName: string,
+  newCourseName: string
+): Promise<void> {
+  const oldId = stablePriorityBoardId(oldCourseName);
+  const newId = stablePriorityBoardId(newCourseName);
+  if (oldId === newId) return;
+  try {
+    const existing = await loadCloudPriorityBoard(uid, oldCourseName);
+    if (!existing) return;
+    await saveCloudPriorityBoard(uid, newCourseName, existing);
+    await deleteDoc(doc(db, 'users', uid, 'priorityBoards', oldId)).catch(() => {});
+  } catch {
+    // Non-fatal rename migration
   }
 }

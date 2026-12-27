@@ -11,6 +11,7 @@ import type {
   SlideExternalLink,
   SlidesSourceType,
 } from '../../src/types/lecture.ts';
+import { getFfmpegPath, getFfprobePath } from './mediaBin.ts';
 
 const MAX_ZIP_ENTRIES = 2500;
 const MAX_XML_BYTES = 10 * 1024 * 1024; // 10 MB per XML entry
@@ -77,7 +78,8 @@ const xmlParser = new XMLParser({
 
 function runCmd(cmd: string, args: string[], timeoutMs = 180000): Promise<void> {
   return new Promise((resolve, reject) => {
-    const proc = spawn(cmd, args, { shell: false });
+    const resolved = cmd === 'ffmpeg' ? getFfmpegPath() : cmd === 'ffprobe' ? getFfprobePath() : cmd;
+    const proc = spawn(resolved, args, { shell: false });
     let err = '';
     const timer = setTimeout(() => {
       proc.kill('SIGKILL');

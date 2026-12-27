@@ -63,7 +63,8 @@
     print-color-adjust: exact;
   }
 
-  .study-booklet-print {
+  .study-booklet-print,
+  .important-points-print {
     display: block !important;
     width: 100% !important;
     color: #000 !important;

@@ -76,6 +76,18 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidPriorityBoard(data, userId) {
+      return data.keys().hasAll(['ownerId', 'courseName', 'pool', 'c1', 'c2', 'c3', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'courseName', 'pool', 'c1', 'c2', 'c3', 'updatedAt'])
+        && data.ownerId is string && data.ownerId == userId && isValidId(data.ownerId)
+        && data.courseName is string && data.courseName.size() >= 1 && data.courseName.size() <= 80
+        && isStringList(data.pool, 250)
+        && isStringList(data.c1, 250)
+        && isStringList(data.c2, 250)
+        && isStringList(data.c3, 250)
+        && data.updatedAt is timestamp;
+    }
+
     function isValidCloudLecture(data, userId) {
       return data.keys().hasAll([
           'ownerId', 'title', 'course', 'status', 'sourceType', 'sectionMode',
@@ -174,23 +186,29 @@ service cloud.firestore {
           'slideSummaries', 'segments', 'createdAt', 'updatedAt'
         ])
         && data.keys().hasOnly([
-          'ownerId', 'lectureId', 'title', 'course', 'sectionMode',
-          'slideCount', 'duration', 'hasAudio', 'hasSlides', 'importantCount',
-          'overview', 'slideSummaries', 'segments', 'studyKit', 'createdAt', 'updatedAt'
+          'ownerId', 'lectureId', 'title', 'course', 'sectionMode', 'slidesSourceType',
+          'slideCount', 'duration', 'hasAudio', 'hasSlides', 'hasAudioFile', 'hasSlidesFile',
+          'importantCount', 'overview', 'slideSummaries', 'segments', 'slideAssets',
+          'slideNotes', 'studyKit', 'createdAt', 'updatedAt'
         ])
         && data.ownerId is string && data.ownerId == userId && isValidId(data.ownerId)
         && data.lectureId is string && isValidId(data.lectureId)
         && data.title is string && data.title.size() >= 1 && data.title.size() <= 120
         && data.course is string && data.course.size() >= 1 && data.course.size() <= 80
         && data.sectionMode is string && data.sectionMode in ['slides', 'topics']
+        && (!('slidesSourceType' in data) || (data.slidesSourceType is string && data.slidesSourceType in ['pdf', 'pptx', 'ppt', 'video']))
         && data.slideCount is number && data.slideCount >= 0 && data.slideCount <= 600
         && data.duration is number && data.duration >= 0 && data.duration <= 43200
         && data.hasAudio is bool
         && data.hasSlides is bool
+        && (!('hasAudioFile' in data) || data.hasAudioFile is bool)
+        && (!('hasSlidesFile' in data) || data.hasSlidesFile is bool)
         && data.importantCount is number && data.importantCount >= 0 && data.importantCount <= 2000
         && isOptString(data, 'overview', 1500)
         && data.slideSummaries is list && data.slideSummaries.size() <= 250 && (data.slideSummaries.size() == 0 || data.slideSummaries[0] is map)
         && data.segments is list && data.segments.size() <= 450 && (data.segments.size() == 0 || data.segments[0] is map)
+        && (!('slideAssets' in data) || (data.slideAssets is list && data.slideAssets.size() <= 250 && (data.slideAssets.size() == 0 || data.slideAssets[0] is map)))
+        && (!('slideNotes' in data) || (data.slideNotes is map && data.slideNotes.size() <= 250))
         && (!('studyKit' in data) || (data.studyKit is map && data.studyKit.keys().hasOnly(['quiz', 'flashcards', 'generatedAt'])))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
@@ -273,6 +291,26 @@ service cloud.firestore {
           && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'updatedAt']);
 
         allow delete: if isOwner(userId) && isValidId(folderId);
+      }
+
+      // ---- Per-Course Study Priority Boards ----
+      match /priorityBoards/{boardId} {
+        allow get: if isOwner(userId) && isValidId(boardId);
+        allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+
+        allow create: if isOwner(userId)
+          && isValidId(boardId)
+          && isValidPriorityBoard(incoming(), userId)
+          && incoming().updatedAt == request.time;
+
+        allow update: if isOwner(userId)
+          && isValidId(boardId)
+          && isValidPriorityBoard(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['courseName', 'pool', 'c1', 'c2', 'c3', 'updatedAt']);
+
+        allow delete: if isOwner(userId) && isValidId(boardId);
       }
 
       // ---- Cloud-Synced Lectures ----
@@ -461,8 +499,9 @@ service cloud.firestore {
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly([
-          'title', 'course', 'sectionMode', 'slideCount', 'duration', 'hasAudio', 'hasSlides',
-          'importantCount', 'overview', 'slideSummaries', 'segments', 'studyKit', 'updatedAt'
+          'title', 'course', 'sectionMode', 'slidesSourceType', 'slideCount', 'duration',
+          'hasAudio', 'hasSlides', 'hasAudioFile', 'hasSlidesFile', 'importantCount',
+          'overview', 'slideSummaries', 'segments', 'slideAssets', 'slideNotes', 'studyKit', 'updatedAt'
         ]);
 
       allow delete: if isVerifiedUser()

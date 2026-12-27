@@ -403,6 +403,10 @@
           "type": "string",
           "enum": ["slides", "topics"]
         },
+        "slidesSourceType": {
+          "type": "string",
+          "enum": ["pdf", "pptx", "ppt", "video"]
+        },
         "slideCount": {
           "type": "number"
         },
@@ -413,6 +417,12 @@
           "type": "boolean"
         },
         "hasSlides": {
+          "type": "boolean"
+        },
+        "hasAudioFile": {
+          "type": "boolean"
+        },
+        "hasSlidesFile": {
           "type": "boolean"
         },
         "importantCount": {
@@ -429,6 +439,14 @@
         "segments": {
           "type": "array",
           "description": "Sanitized transcript segments (max 450 entries)."
+        },
+        "slideAssets": {
+          "type": "array",
+          "description": "Extracted slide texts, speaker notes, and external links (max 250 entries)."
+        },
+        "slideNotes": {
+          "type": "object",
+          "description": "Optional personal notes per slide when owner opts in (max 250 entries)."
         },
         "studyKit": {
           "type": "object",
@@ -459,6 +477,44 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "CoursePriorityBoard": {
+      "title": "Course Priority Board",
+      "description": "Per-course Kanban study priority board storing ordered lecture IDs across four mastery columns.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "courseName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "pool": {
+          "type": "array",
+          "description": "Unclassified lecture IDs in study order (max 250)."
+        },
+        "c1": {
+          "type": "array",
+          "description": "Weak lectures to study first (max 250)."
+        },
+        "c2": {
+          "type": "array",
+          "description": "Medium lectures to review (max 250)."
+        },
+        "c3": {
+          "type": "array",
+          "description": "Mastered lectures for quick review (max 250)."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "courseName", "pool", "c1", "c2", "c3", "updatedAt"]
     }
   },
   "firestore": {
@@ -473,6 +529,10 @@
     "/users/{userId}/courseFolders/{folderId}": {
       "schema": { "$ref": "#/entities/CourseFolder" },
       "description": "User-owned folders that group related courses/subjects together."
+    },
+    "/users/{userId}/priorityBoards/{boardId}": {
+      "schema": { "$ref": "#/entities/CoursePriorityBoard" },
+      "description": "Per-course Kanban study priority board ordering lecture IDs across mastery columns."
     },
     "/users/{userId}/lectures/{lectureId}": {
       "schema": { "$ref": "#/entities/CloudLecture" },

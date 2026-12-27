@@ -5,13 +5,29 @@ interface SlideCanvasProps {
   pdf: PDFDocumentProxy | null;
   pageNumber: number;
   totalSlides: number;
+  eager?: boolean;
+  pdfStatus?: 'loading' | 'ready' | 'error' | 'missing';
+  onRetryPdf?: () => void;
 }
 
-export function SlideCanvas({ pdf, pageNumber, totalSlides }: SlideCanvasProps) {
+export function SlideCanvas({
+  pdf,
+  pageNumber,
+  totalSlides,
+  eager = false,
+  pdfStatus,
+  onRetryPdf,
+}: SlideCanvasProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const [visible, setVisible] = useState(pageNumber <= 3);
+  const [visible, setVisible] = useState(eager || pageNumber <= 3);
   const [rendered, setRendered] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const [retryNonce, setRetryNonce] = useState(0);
+
+  useEffect(() => {
+    if (eager) setVisible(true);
+  }, [eager, pageNumber]);
 
   useEffect(() => {
     if (visible) return;
@@ -34,6 +50,8 @@ export function SlideCanvas({ pdf, pageNumber, totalSlides }: SlideCanvasProps) 
     if (!pdf || !visible || !canvasRef.current) return;
     let cancelled = false;
     let renderTask: { cancel?: () => void } | null = null;
+    setRendered(false);
+    setFailed(false);
 
     (async () => {
       try {
@@ -44,7 +62,10 @@ export function SlideCanvas({ pdf, pageNumber, totalSlides }: SlideCanvasProps) 
         if (!ctx) return;
 
         const base = page.getViewport({ scale: 1 });
-        const cssWidth = canvas.clientWidth || 600;
+        const cssWidth = Math.max(
+          320,
+          canvas.clientWidth || containerRef.current?.clientWidth || 640
+        );
         const dpr = Math.min(2, window.devicePixelRatio || 1);
         const scale = Math.min(3, (cssWidth * dpr) / base.width);
         const viewport = page.getViewport({ scale });
@@ -56,8 +77,11 @@ export function SlideCanvas({ pdf, pageNumber, totalSlides }: SlideCanvasProps) 
         renderTask = task;
         await task.promise;
         if (!cancelled) setRendered(true);
-      } catch {
-        // Ignore cancelled render tasks during rapid unmount
+      } catch (err) {
+        if (cancelled) return;
+        const msg = err instanceof Error ? err.message : '';
+        if (/cancel/i.test(msg)) return;
+        setFailed(true);
       }
     })();
 
@@ -65,7 +89,10 @@ export function SlideCanvas({ pdf, pageNumber, totalSlides }: SlideCanvasProps) 
       cancelled = true;
       renderTask?.cancel?.();
     };
-  }, [pdf, visible, pageNumber]);
+  }, [pdf, visible, pageNumber, retryNonce]);
+
+  const effectiveError = failed || pdfStatus === 'error';
+  const effectiveMissing = !pdf && pdfStatus === 'missing';
 
   return (
     <div ref={containerRef} className="lg:sticky lg:top-20">
@@ -78,9 +105,39 @@ export function SlideCanvas({ pdf, pageNumber, totalSlides }: SlideCanvasProps) 
             rendered ? 'opacity-100' : 'opacity-40'
           }`}
         />
-        {!rendered && (
+        {!rendered && !effectiveError && !effectiveMissing && (
           <div className="absolute inset-0 flex items-center justify-center text-sm text-slate-400">
             جاري تحميل سلايد {pageNumber}…
+          </div>
+        )}
+        {effectiveMissing && !effectiveError && (
+          <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-slate-50/95 p-4 text-center text-xs text-slate-600 dark:bg-slate-900/95 dark:text-slate-300">
+            <span>ملف السلايدات مش محمّل حالياً.</span>
+            {onRetryPdf && (
+              <button
+                type="button"
+                onClick={onRetryPdf}
+                className="cursor-pointer rounded-lg bg-indigo-600 px-3 py-1.5 text-[11px] font-bold text-white hover:bg-indigo-700"
+              >
+                تحميل من Drive
+              </button>
+            )}
+          </div>
+        )}
+        {effectiveError && (
+          <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-slate-50/95 p-4 text-center text-xs text-slate-700 dark:bg-slate-900/95 dark:text-slate-200">
+            <span>تعذّر عرض صورة سلايد {pageNumber}.</span>
+            <button
+              type="button"
+              onClick={() => {
+                setFailed(false);
+                if (onRetryPdf) onRetryPdf();
+                setRetryNonce((n) => n + 1);
+              }}
+              className="cursor-pointer rounded-lg bg-indigo-600 px-3 py-1.5 text-[11px] font-bold text-white hover:bg-indigo-700"
+            >
+              إعادة المحاولة
+            </button>
           </div>
         )}
       </div>

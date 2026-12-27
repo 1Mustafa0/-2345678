@@ -286,20 +286,49 @@ function deriveFallbackTitle(fileName?: string): string {
   return base || 'محاضرة جديدة';
 }
 
+interface StoredShareSnapshot extends SharedLecturePayload {
+  serverLectureId: string;
+  includeNotes?: boolean;
+}
+
 function buildSanitizedShareSnapshot(
   shareId: string,
   meta: LectureMeta,
-  result: LectureResult
-): SharedLecturePayload {
+  result: LectureResult,
+  opts?: { includeNotes?: boolean }
+): StoredShareSnapshot {
+  const includeNotes = Boolean(opts?.includeNotes);
+  const rawNotes = includeNotes && result.slideNotes && typeof result.slideNotes === 'object'
+    ? result.slideNotes
+    : undefined;
+  const cleanNotes: Record<string, string> = {};
+  if (rawNotes) {
+    for (const [k, v] of Object.entries(rawNotes).slice(0, 250)) {
+      if (/^\d+$/.test(k) && typeof v === 'string' && v.trim()) {
+        cleanNotes[k] = v.slice(0, 4000);
+      }
+    }
+  }
   return {
     shareId,
+    serverLectureId: meta.id,
+    includeNotes,
     title: String(meta.title || 'محاضرة').slice(0, 120),
     course: String(meta.course || DEFAULT_COURSE).slice(0, 80),
     sectionMode: result.sectionMode || meta.sectionMode || 'slides',
+    ...(result.slidesSourceType || meta.slidesSourceType
+      ? { slidesSourceType: result.slidesSourceType || meta.slidesSourceType }
+      : {}),
     slideCount: Math.max(0, Number(result.slideCount ?? meta.slideCount ?? 0)),
     duration: Math.max(0, Number(result.duration ?? 0)),
     hasAudio: Boolean(result.hasAudio ?? meta.hasAudio ?? false),
     hasSlides: Boolean(result.hasSlides ?? meta.hasSlides ?? false),
+    ...(result.embeddedVideoCount !== undefined
+      ? { embeddedVideoCount: Number(result.embeddedVideoCount || 0) }
+      : {}),
+    ...(result.embeddedAudioCount !== undefined
+      ? { embeddedAudioCount: Number(result.embeddedAudioCount || 0) }
+      : {}),
     importantCount: (result.segments || []).filter((s) => s.important).length,
     ...(result.overview ? { overview: String(result.overview).slice(0, 2000) } : {}),
     slideSummaries: Array.isArray(result.slideSummaries) ? result.slideSummaries : [],
@@ -315,10 +344,34 @@ function buildSanitizedShareSnapshot(
           ...(s.pauseBefore ? { pauseBefore: Number(s.pauseBefore) } : {}),
         }))
       : [],
+    ...(Array.isArray(result.slideAssets) && result.slideAssets.length > 0
+      ? { slideAssets: result.slideAssets }
+      : {}),
+    ...(includeNotes && Object.keys(cleanNotes).length > 0 ? { slideNotes: cleanNotes } : {}),
     ...(result.studyKit ? { studyKit: result.studyKit } : {}),
+    ...(result.quality ? { quality: result.quality } : {}),
     createdAt: meta.createdAt || new Date().toISOString(),
     updatedAt: new Date().toISOString(),
   };
+}
+
+const SAFE_SHARE_MEDIA_RE = /^[a-zA-Z0-9._\-]{1,128}$/;
+
+async function resolveSharedLectureDir(shareId: string): Promise<{
+  snapshot: StoredShareSnapshot;
+  dir: string;
+} | null> {
+  const shareFile = safeSharePath(shareId);
+  if (!shareFile || !fs.existsSync(shareFile)) return null;
+  try {
+    const snapshot = await readJson<StoredShareSnapshot>(shareFile);
+    if (!snapshot?.serverLectureId) return null;
+    const dir = safeLectureDir(snapshot.serverLectureId);
+    if (!dir || !fs.existsSync(dir)) return null;
+    return { snapshot, dir };
+  } catch {
+    return null;
+  }
 }
 
 async function setStatus(id: string, patch: Partial<LectureMeta>): Promise<void> {
@@ -3174,10 +3227,13 @@ app.post('/api/lectures/:id/share', async (req, res) => {
       res.status(500).json({ error: 'فشل إنشاء رابط المشاركة' });
       return;
     }
-    const snapshot = buildSanitizedShareSnapshot(shareId, meta, result);
+    const includeNotes = Boolean(req.body?.includeNotes);
+    const snapshot = buildSanitizedShareSnapshot(shareId, meta, result, { includeNotes });
     await writeJsonAtomic(shareFile, snapshot);
     await setStatus(req.params.id, { shareId });
-    res.json({ shareId, url: `/share/${shareId}` });
+    const hasAudioFile = fs.existsSync(path.join(dir, 'audio.mp3'));
+    const hasSlidesFile = fs.existsSync(path.join(dir, 'slides.pdf'));
+    res.json({ shareId, url: `/share/${shareId}`, hasAudioFile, hasSlidesFile });
   } catch (err) {
     const message = err instanceof Error ? err.message : 'فشل إنشاء رابط المشاركة';
     res.status(500).json({ error: message });
@@ -3212,7 +3268,8 @@ app.delete('/api/lectures/:id/share', async (req, res) => {
   }
 });
 
-// Public read-only share endpoint — intentionally NO auth required for classmates opening a share link.
+// Public read-only share endpoints — intentionally NO auth required for classmates opening a valid high-entropy share link.
+// Revoking the share link deletes the snapshot file and immediately cuts off JSON + audio + slides + media access.
 app.get('/api/shares/:shareId', async (req, res) => {
   const shareFile = safeSharePath(req.params.shareId);
   if (!shareFile || !fs.existsSync(shareFile)) {
@@ -3220,12 +3277,85 @@ app.get('/api/shares/:shareId', async (req, res) => {
     return;
   }
   try {
-    const snapshot = await readJson<SharedLecturePayload>(shareFile);
+    const raw = await readJson<StoredShareSnapshot>(shareFile);
+    const { serverLectureId, includeNotes: _includeNotes, ...publicPayload } = raw;
+    void _includeNotes;
+    const lecDir = serverLectureId ? safeLectureDir(serverLectureId) : null;
+    const hasAudioFile = Boolean(lecDir && fs.existsSync(path.join(lecDir, 'audio.mp3')));
+    const hasSlidesFile = Boolean(lecDir && fs.existsSync(path.join(lecDir, 'slides.pdf')));
+    const safeSid = encodeURIComponent(req.params.shareId);
     res.setHeader('Cache-Control', 'no-store');
-    res.json(snapshot);
+    res.json({
+      ...publicPayload,
+      hasAudioFile,
+      hasSlidesFile,
+      ...(hasAudioFile ? { audioUrl: `/api/shares/${safeSid}/audio` } : {}),
+      ...(hasSlidesFile ? { slidesUrl: `/api/shares/${safeSid}/slides` } : {}),
+    });
   } catch {
     res.status(404).json({ error: 'رابط المشاركة غير متاح حالياً' });
   }
+});
+
+app.get('/api/shares/:shareId/audio', async (req, res) => {
+  const resolved = await resolveSharedLectureDir(req.params.shareId);
+  if (!resolved) {
+    res.status(404).json({ error: 'رابط المشاركة غير متاح' });
+    return;
+  }
+  const filePath = path.join(resolved.dir, 'audio.mp3');
+  if (!fs.existsSync(filePath)) {
+    res.status(404).json({ error: 'ملف الصوت مش متاح على السيرفر حالياً' });
+    return;
+  }
+  if (req.query.download === '1') {
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="lecture-${encodeURIComponent(req.params.shareId.slice(0, 10))}.mp3"`
+    );
+  }
+  sendMediaFile(req, res, filePath);
+});
+
+app.get('/api/shares/:shareId/slides', async (req, res) => {
+  const resolved = await resolveSharedLectureDir(req.params.shareId);
+  if (!resolved) {
+    res.status(404).json({ error: 'رابط المشاركة غير متاح' });
+    return;
+  }
+  const filePath = path.join(resolved.dir, 'slides.pdf');
+  if (!fs.existsSync(filePath)) {
+    res.status(404).json({ error: 'ملف السلايدات مش متاح على السيرفر حالياً' });
+    return;
+  }
+  if (req.query.download === '1') {
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="slides-${encodeURIComponent(req.params.shareId.slice(0, 10))}.pdf"`
+    );
+  }
+  sendMediaFile(req, res, filePath);
+});
+
+app.get('/api/shares/:shareId/media/:filename', async (req, res) => {
+  const resolved = await resolveSharedLectureDir(req.params.shareId);
+  if (!resolved) {
+    res.status(404).json({ error: 'رابط المشاركة غير متاح' });
+    return;
+  }
+  const rawName = String(req.params.filename || '');
+  const base = path.basename(rawName);
+  if (!base || base !== rawName || !SAFE_SHARE_MEDIA_RE.test(base)) {
+    res.status(400).json({ error: 'اسم الملف غير صالح' });
+    return;
+  }
+  const mediaDir = path.resolve(resolved.dir, 'media');
+  const filePath = path.resolve(mediaDir, base);
+  if (!filePath.startsWith(mediaDir + path.sep) || !fs.existsSync(filePath)) {
+    res.status(404).json({ error: 'الملف غير موجود' });
+    return;
+  }
+  sendMediaFile(req, res, filePath);
 });
 
 app.delete('/api/lectures/:id', async (req, res) => {

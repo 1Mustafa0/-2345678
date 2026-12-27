@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
+import { getFfmpegPath, getFfprobePath } from './mediaBin.ts';
 
 export interface TimeSpan {
   start: number;
@@ -28,9 +29,16 @@ export function chooseTargetChunkSeconds(totalSeconds: number): number {
   return 300; // <= 25 min: 5 min chunks
 }
 
+function resolveBin(cmd: string): string {
+  if (cmd === 'ffmpeg') return getFfmpegPath();
+  if (cmd === 'ffprobe') return getFfprobePath();
+  return cmd;
+}
+
 function run(cmd: string, args: string[], wantErr = false): Promise<string> {
   return new Promise((resolve, reject) => {
-    const proc = spawn(cmd, args, { shell: false });
+    const resolved = resolveBin(cmd);
+    const proc = spawn(resolved, args, { shell: false });
     let out = '';
     let err = '';
     proc.stdout.on('data', (d: Buffer) => {

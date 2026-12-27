@@ -23,6 +23,7 @@ import {
   Mic,
   Pencil,
   Plus,
+  RefreshCw,
   Search,
   Sparkles,
   Star,
@@ -35,6 +36,7 @@ import {
   deleteCloudLecture,
   listCloudCourses,
   listCloudLectures,
+  migrateCloudPriorityBoard,
   renameCloudCourse,
   saveCloudCourse,
   saveCloudLecture,
@@ -42,9 +44,28 @@ import {
   updateCloudLectureMeta,
 } from '../lib/cloudStore';
 import { uploadLectureChunked } from '../lib/chunkUpload';
-import { connectGoogleDrive, getDriveAccessToken, getIdTokenHeader } from '../lib/firebase';
-import { deleteAudioFromDrive } from '../lib/googleDrive';
-import { deleteLocalAudio, deleteLocalSlides, saveLocalAudio } from '../lib/localMediaCache';
+import {
+  uploadAndVerifyAudioToDrive,
+  uploadAndVerifySlidesToDrive,
+} from '../lib/driveSync';
+import {
+  connectGoogleDrive,
+  getDriveAccessToken,
+  getIdTokenHeader,
+  hasDriveAccessToken,
+  subscribeDriveTokenChange,
+} from '../lib/firebase';
+import { deleteAudioFromDrive, verifyDriveFileExists } from '../lib/googleDrive';
+import { packSlideImagesToPdf } from '../lib/imagesToPdf';
+import {
+  deleteLocalAudio,
+  deleteLocalSlides,
+  getLocalAudio,
+  getLocalSlides,
+  listLocalMediaAvailability,
+  saveLocalAudio,
+  saveLocalSlides,
+} from '../lib/localMediaCache';
 import { formatBytes, formatTime } from '../lib/pdf';
 import {
   detectSlidesSourceType,
@@ -76,6 +97,8 @@ interface HomeViewProps {
   onSignOut: () => void;
   onOpenLecture: (id: string, opts?: { slide?: number; start?: number; fromCourse?: string | null }) => void;
   onOpenCourse: (course: string) => void;
+  onOpenImportant: (course?: string | null) => void;
+  onOpenPriorities: (course?: string | null) => void;
   onBackToHome: () => void;
   onCourseRenamed: (nextCourse: string) => void;
 }
@@ -127,6 +150,8 @@ export function HomeView({
   onSignOut,
   onOpenLecture,
   onOpenCourse,
+  onOpenImportant,
+  onOpenPriorities,
   onBackToHome,
   onCourseRenamed,
 }: HomeViewProps) {
@@ -201,6 +226,75 @@ export function HomeView({
     Record<string, 'syncing' | 'synced' | 'error'>
   >({});
 
+  const [localMediaIds, setLocalMediaIds] = useState<{
+    audioIds: Set<string>;
+    slideIds: Set<string>;
+  }>(() => ({ audioIds: new Set(), slideIds: new Set() }));
+
+  const [driveConnected, setDriveConnected] = useState(() => hasDriveAccessToken(user?.uid));
+  const [verifiedDriveMap, setVerifiedDriveMap] = useState<Record<string, boolean>>({});
+  const verifiedDriveAttemptedRef = useRef<Set<string>>(new Set());
+  const [syncingAllCloud, setSyncingAllCloud] = useState(false);
+
+  useEffect(() => {
+    setDriveConnected(hasDriveAccessToken(user?.uid));
+    return subscribeDriveTokenChange((connected) => {
+      setDriveConnected(connected && hasDriveAccessToken(user?.uid));
+    });
+  }, [user?.uid]);
+
+  useEffect(() => {
+    let active = true;
+    listLocalMediaAvailability().then((res) => {
+      if (active) setLocalMediaIds(res);
+    });
+    return () => {
+      active = false;
+    };
+  }, [lectures.length]);
+
+  useEffect(() => {
+    if (!driveConnected || !user?.uid || !lectures.length) return;
+    const token = getDriveAccessToken(user.uid);
+    if (!token) return;
+    const idsToCheck: string[] = [];
+    for (const lec of lectures) {
+      if (lec.driveAudioFileId && !verifiedDriveAttemptedRef.current.has(lec.driveAudioFileId)) {
+        idsToCheck.push(lec.driveAudioFileId);
+      }
+      if (lec.driveSlidesFileId && !verifiedDriveAttemptedRef.current.has(lec.driveSlidesFileId)) {
+        idsToCheck.push(lec.driveSlidesFileId);
+      }
+    }
+    if (!idsToCheck.length) return;
+    const uniqueIds = [...new Set(idsToCheck)];
+    for (const id of uniqueIds) verifiedDriveAttemptedRef.current.add(id);
+
+    let cancelled = false;
+    (async () => {
+      const updates: Record<string, boolean> = {};
+      for (const id of uniqueIds) {
+        if (cancelled) break;
+        try {
+          updates[id] = await verifyDriveFileExists(id, user.uid, token);
+        } catch (err) {
+          verifiedDriveAttemptedRef.current.delete(id);
+          if ((err as { name?: string })?.name === 'DriveAuthError') {
+            setDriveConnected(false);
+            break;
+          }
+        }
+      }
+      if (!cancelled && Object.keys(updates).length > 0) {
+        setVerifiedDriveMap((prev) => ({ ...prev, ...updates }));
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [driveConnected, user?.uid, lectures]);
+
   const [draggedLectureId, setDraggedLectureId] = useState<string | null>(null);
   const [dropTargetLectureId, setDropTargetLectureId] = useState<string | null>(null);
   const [dropPosition, setDropPosition] = useState<'before' | 'after'>('before');
@@ -254,7 +348,28 @@ export function HomeView({
       }
       for (const sl of serverLectures) {
         const existing = mergedMap.get(sl.id);
-        mergedMap.set(sl.id, existing ? { ...existing, ...sl, fromCloud: true } : sl);
+        mergedMap.set(
+          sl.id,
+          existing
+            ? {
+                ...existing,
+                ...sl,
+                fromCloud: true,
+                ...(existing.driveAudioFileId && !sl.driveAudioFileId
+                  ? { driveAudioFileId: existing.driveAudioFileId }
+                  : {}),
+                ...(existing.driveAudioName && !sl.driveAudioName
+                  ? { driveAudioName: existing.driveAudioName }
+                  : {}),
+                ...(existing.driveSlidesFileId && !sl.driveSlidesFileId
+                  ? { driveSlidesFileId: existing.driveSlidesFileId }
+                  : {}),
+                ...(existing.driveSlidesName && !sl.driveSlidesName
+                  ? { driveSlidesName: existing.driveSlidesName }
+                  : {}),
+              }
+            : sl
+        );
       }
       const mergedLectures = sortLecturesList([...mergedMap.values()]);
       setLectures(mergedLectures);
@@ -282,17 +397,22 @@ export function HomeView({
     return () => window.clearTimeout(timer);
   }, [lectures, loadLecturesAndCourses]);
 
-  // Background auto-backup: sync finished server lectures (including full transcript & slide texts)
-  // straight from the Home list so lectures are backed up even if the user doesn't open them first.
+  // Background auto-backup: sync finished server lectures that are missing ANY cloud part
+  // (transcript, summaries, slide count, or doc itself) so lectures stay complete across restarts.
   useEffect(() => {
     if (!user?.uid || bgSyncRunningRef.current) return;
-    const pending = lectures.filter(
-      (l) =>
-        l.status === 'done' &&
-        serverLectureIdsRef.current.has(l.id) &&
-        !l.hasTranscript &&
-        !bgSyncAttemptedRef.current.has(l.id)
-    );
+    const pending = lectures.filter((l) => {
+      if (l.status !== 'done' || !serverLectureIdsRef.current.has(l.id)) return false;
+      if (bgSyncAttemptedRef.current.has(l.id)) return false;
+      const missingCore =
+        !l.fromCloud ||
+        !l.hasTranscript ||
+        !l.hasSummaries ||
+        !l.hasStudyKit ||
+        !l.slideCount ||
+        l.title === 'محاضرة بدون عنوان';
+      return missingCore;
+    });
     if (!pending.length) return;
     let cancelled = false;
     bgSyncRunningRef.current = true;
@@ -312,7 +432,10 @@ export function HomeView({
             if (!detail.result) throw new Error('empty result');
             const counts = await saveCloudLecture(user.uid, detail);
             if (cancelled) break;
-            setCloudBgSyncMap((prev) => ({ ...prev, [item.id]: 'synced' }));
+            setCloudBgSyncMap((prev) => ({
+              ...prev,
+              [item.id]: counts.verified ? 'synced' : 'error',
+            }));
             setLectures((prev) =>
               prev.map((l) =>
                 l.id === item.id
@@ -320,6 +443,9 @@ export function HomeView({
                       ...l,
                       fromCloud: true,
                       hasTranscript: counts.segmentsSaved > 0 || l.hasTranscript,
+                      hasSummaries: counts.summariesSaved > 0 || l.hasSummaries,
+                      hasStudyKit: counts.studyKitSaved || l.hasStudyKit,
+                      slideCount: Math.max(l.slideCount || 0, detail.result?.slideCount || 0),
                     }
                   : l
               )
@@ -573,7 +699,11 @@ export function HomeView({
           headers,
           body: JSON.stringify({ oldName, newName: clean }),
         }),
-        user?.uid ? renameCloudCourse(user.uid, oldName, clean).catch(() => {}) : Promise.resolve(),
+        user?.uid
+          ? renameCloudCourse(user.uid, oldName, clean)
+              .then(() => migrateCloudPriorityBoard(user.uid, oldName, clean))
+              .catch(() => {})
+          : Promise.resolve(),
       ]);
       const body = (await res.json().catch(() => ({}))) as {
         courses?: string[];
@@ -861,15 +991,246 @@ export function HomeView({
           setMsg(label);
         },
       });
-      if (mediaFile && !mediaFile.type.startsWith('video/') && mediaFile.size <= 80 * 1024 * 1024) {
-        await saveLocalAudio(lectureId, mediaFile, mediaFile.name);
+
+      // Save locally first so playback/slides are instant and never lost even offline.
+      const saveWarnings: string[] = [];
+      if (mediaFile && !mediaFile.type.startsWith('video/') && mediaFile.size <= 250 * 1024 * 1024) {
+        const savedAudio = await saveLocalAudio(lectureId, mediaFile, mediaFile.name);
+        if (!savedAudio) saveWarnings.push('الصوت ما اتحفظش على الجهاز (المساحة أو المتصفح)');
       }
+      if (slidesFile && slidesType === 'pdf' && slidesFile.size <= 250 * 1024 * 1024) {
+        const savedSlides = await saveLocalSlides(lectureId, slidesFile, slidesFile.name);
+        if (!savedSlides) saveWarnings.push('السلايدات ما اتحفظتش على الجهاز (المساحة أو المتصفح)');
+      }
+
+      // If Google Drive is connected, also persist & strictly verify BOTH audio and slides in the cloud right away.
+      // If Drive isn't connected yet, never block extraction — user can connect and sync in 1 click anytime.
+      if (user?.uid) {
+        const token = getDriveAccessToken(user.uid);
+        if (token) {
+          const lecTitle = title.trim() || mediaFile?.name || slidesFile?.name || 'محاضرة بدون عنوان';
+          const lectureStub = {
+            id: lectureId,
+            title: lecTitle,
+            course: chosenCourse || DEFAULT_COURSE,
+            status: 'processing' as const,
+            slidesSourceType: slidesFile ? slidesType : isVideoFileSelected ? ('video' as const) : undefined,
+            sectionMode: slidesFile || isVideoFileSelected ? ('slides' as const) : ('topics' as const),
+            slideCount: pdfCheck?.slideCount ?? 0,
+            hasAudio: Boolean(mediaFile),
+            hasSlides: Boolean(slidesFile),
+          };
+          if (mediaFile) {
+            setMsg('جاري حفظ الصوت في السحابة (Google Drive)…');
+            setUploadPct(10);
+            try {
+              const up = await uploadAndVerifyAudioToDrive({
+                uid: user.uid,
+                lectureId,
+                title: lecTitle,
+                blob: mediaFile,
+                originalName: mediaFile.name,
+                token,
+                lectureStub,
+                onProgress: (pct) => setUploadPct(pct),
+              });
+              verifiedDriveAttemptedRef.current.add(up.fileId);
+              setVerifiedDriveMap((prev) => ({ ...prev, [up.fileId]: true }));
+            } catch {
+              saveWarnings.push('فشل رفع الصوت لـ Google Drive (اضغط «مزامنة الكل» بعدين)');
+            }
+          }
+          if (slidesFile) {
+            setMsg('جاري حفظ السلايدات في السحابة (Google Drive)…');
+            setUploadPct(10);
+            try {
+              const up = await uploadAndVerifySlidesToDrive({
+                uid: user.uid,
+                lectureId,
+                title: lecTitle,
+                blob: slidesFile,
+                originalName: slidesFile.name,
+                token,
+                lectureStub,
+                onProgress: (pct) => setUploadPct(pct),
+              });
+              verifiedDriveAttemptedRef.current.add(up.fileId);
+              setVerifiedDriveMap((prev) => ({ ...prev, [up.fileId]: true }));
+            } catch {
+              saveWarnings.push('فشل رفع السلايدات لـ Google Drive (اضغط «مزامنة الكل» بعدين)');
+            }
+          }
+        }
+      }
+
+      if (saveWarnings.length > 0) {
+        showMoveToast(saveWarnings.join(' · '));
+      }
+
       onOpenLecture(lectureId);
     } catch (err) {
       setIsErr(true);
       setMsg(err instanceof Error ? err.message : 'حصلت مشكلة في الرفع، جرب تاني.');
       setSubmitting(false);
       setUploadPct(null);
+    }
+  }
+
+  async function handleConnectAndSyncCloud() {
+    if (!user?.uid || syncingAllCloud) return;
+    setSyncingAllCloud(true);
+    setActionError('');
+    try {
+      let token = getDriveAccessToken(user.uid);
+      if (!token) {
+        token = await connectGoogleDrive(user.email);
+        setDriveConnected(hasDriveAccessToken(user.uid));
+      }
+      let uploadedCount = 0;
+      let skippedCount = 0;
+
+      for (const lec of lectures) {
+        const lectureStub = {
+          id: lec.id,
+          title: lec.title || 'محاضرة بدون عنوان',
+          course: lec.course || DEFAULT_COURSE,
+          status: lec.status,
+          slidesSourceType: lec.slidesSourceType,
+          sectionMode: lec.sectionMode,
+          slideCount: lec.slideCount ?? 0,
+          hasAudio: lec.hasAudio !== false,
+          hasSlides: lec.hasSlides !== false,
+        };
+
+        // Sync audio if needed and not verified on Drive
+        if (lec.hasAudio !== false && (!lec.driveAudioFileId || verifiedDriveMap[lec.driveAudioFileId] === false)) {
+          let blob: Blob | null = null;
+          let origName = `${lec.title || 'audio'}.mp3`;
+          const local = await getLocalAudio(lec.id);
+          if (local?.blob && local.blob.size > 0) {
+            blob = local.blob;
+            origName = local.name || origName;
+          } else if (serverLectureIdsRef.current.has(lec.id)) {
+            const authHdr = await getIdTokenHeader();
+            const res = await fetch(`/files/${encodeURIComponent(lec.id)}/audio.mp3`, { headers: authHdr });
+            if (res.ok) {
+              const fetched = await res.blob();
+              if (fetched.size > 0) {
+                blob = fetched;
+                saveLocalAudio(lec.id, fetched, origName, { compact: true }).catch(() => {});
+              }
+            }
+          }
+          if (blob) {
+            try {
+              const up = await uploadAndVerifyAudioToDrive({
+                uid: user.uid,
+                lectureId: lec.id,
+                title: lec.title || 'lecture',
+                blob,
+                originalName: origName,
+                token,
+                lectureStub,
+              });
+              verifiedDriveAttemptedRef.current.add(up.fileId);
+              setVerifiedDriveMap((prev) => ({ ...prev, [up.fileId]: true }));
+              setLectures((prev) =>
+                prev.map((item) =>
+                  item.id === lec.id
+                    ? { ...item, driveAudioFileId: up.fileId, driveAudioName: up.fileName }
+                    : item
+                )
+              );
+              uploadedCount += 1;
+            } catch {
+              skippedCount += 1;
+            }
+          }
+        }
+
+        // Sync slides if needed and not verified on Drive
+        if (lec.hasSlides !== false && (!lec.driveSlidesFileId || verifiedDriveMap[lec.driveSlidesFileId] === false)) {
+          let blob: Blob | null = null;
+          let origName = `${lec.title || 'slides'}.pdf`;
+          const local = await getLocalSlides(lec.id);
+          if (local?.blob && local.blob.size > 0) {
+            blob = local.blob;
+            origName = local.name || origName;
+          } else if (serverLectureIdsRef.current.has(lec.id)) {
+            const authHdr = await getIdTokenHeader();
+            const isPpt = lec.slidesSourceType === 'pptx' || lec.slidesSourceType === 'ppt';
+            if (!isPpt) {
+              const res = await fetch(`/files/${encodeURIComponent(lec.id)}/slides.pdf`, { headers: authHdr });
+              if (res.ok) {
+                const fetched = await res.blob();
+                if (fetched.size > 0) {
+                  blob = fetched;
+                  saveLocalSlides(lec.id, fetched, origName).catch(() => {});
+                }
+              }
+            } else {
+              const detailRes = await fetch(`/api/lectures/${encodeURIComponent(lec.id)}`, { headers: authHdr });
+              if (detailRes.ok) {
+                const detail = (await detailRes.json()) as LectureDetail;
+                const mediaToken = detail.mediaToken ? `?token=${encodeURIComponent(detail.mediaToken)}` : '';
+                const urls = (detail.result?.slideAssets || [])
+                  .map((a) =>
+                    a.renderedImage
+                      ? `/files/${encodeURIComponent(lec.id)}/media/${encodeURIComponent(a.renderedImage)}${mediaToken}`
+                      : ''
+                  )
+                  .filter(Boolean);
+                if (urls.length > 0) {
+                  blob = await packSlideImagesToPdf(urls);
+                  saveLocalSlides(lec.id, blob, origName).catch(() => {});
+                }
+              }
+            }
+          }
+          if (blob) {
+            try {
+              const up = await uploadAndVerifySlidesToDrive({
+                uid: user.uid,
+                lectureId: lec.id,
+                title: lec.title || 'slides',
+                blob,
+                originalName: origName,
+                token,
+                lectureStub,
+              });
+              verifiedDriveAttemptedRef.current.add(up.fileId);
+              setVerifiedDriveMap((prev) => ({ ...prev, [up.fileId]: true }));
+              setLectures((prev) =>
+                prev.map((item) =>
+                  item.id === lec.id
+                    ? { ...item, driveSlidesFileId: up.fileId, driveSlidesName: up.fileName }
+                    : item
+                )
+              );
+              uploadedCount += 1;
+            } catch {
+              skippedCount += 1;
+            }
+          }
+        }
+      }
+
+      if (uploadedCount > 0) {
+        showMoveToast(`تم رفع وتأكيد ${uploadedCount} ${uploadedCount === 1 ? 'ملف' : 'ملفات'} في السحابة`);
+      } else if (skippedCount > 0) {
+        setActionError('بعض الملفات ما قدرتش تترفع للسحابة — جرب تاني بعد شوية.');
+      } else {
+        showMoveToast('تم ربط Google Drive — كل الملفات المتاحة متزامنة');
+      }
+    } catch (err) {
+      const code = (err as { code?: string })?.code || '';
+      if (code === 'auth/popup-blocked') {
+        setActionError('المتصفح منع نافذة ربط Google Drive — اسمح بالنوافذ المنبثقة وجرب تاني.');
+      } else if (code !== 'auth/popup-closed-by-user' && code !== 'auth/cancelled-popup-request') {
+        setActionError(err instanceof Error ? err.message : 'تعذّر ربط Google Drive.');
+      }
+    } finally {
+      setSyncingAllCloud(false);
     }
   }
 
@@ -1250,18 +1611,41 @@ export function HomeView({
                 </div>
                 <div className="h-8 w-px bg-slate-200/80 dark:bg-slate-800" aria-hidden="true" />
                 <div>
-                  <dt className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
-                    نقاط مهمة
-                  </dt>
-                  <dd
-                    className={`font-num text-2xl font-bold ${
-                      selectedCourseStats.totalImportant > 0
-                        ? 'text-amber-600 dark:text-amber-400'
-                        : 'text-slate-900 dark:text-slate-50'
-                    }`}
+                  <button
+                    type="button"
+                    onClick={() => onOpenImportant(activeCourse)}
+                    className="group -m-1.5 cursor-pointer rounded-xl p-1.5 text-right transition hover:bg-amber-50/80 dark:hover:bg-amber-950/30"
+                    title="افتح كل النقاط المهمة في المادة دي"
                   >
-                    {selectedCourseStats.totalImportant}
-                  </dd>
+                    <dt className="text-[11px] font-medium text-slate-500 transition group-hover:text-amber-700 dark:text-slate-400 dark:group-hover:text-amber-300">
+                      نقاط مهمة ↗
+                    </dt>
+                    <dd
+                      className={`font-num text-2xl font-bold ${
+                        selectedCourseStats.totalImportant > 0
+                          ? 'text-amber-600 dark:text-amber-400'
+                          : 'text-slate-900 dark:text-slate-50'
+                      }`}
+                    >
+                      {selectedCourseStats.totalImportant}
+                    </dd>
+                  </button>
+                </div>
+                <div className="h-8 w-px bg-slate-200/80 dark:bg-slate-800" aria-hidden="true" />
+                <div>
+                  <button
+                    type="button"
+                    onClick={() => onOpenPriorities(activeCourse)}
+                    className="group -m-1.5 cursor-pointer rounded-xl p-1.5 text-right transition hover:bg-indigo-50/80 dark:hover:bg-indigo-950/30"
+                    title="افتح لوحة ترتيب أولويات مذاكرة المادة دي"
+                  >
+                    <dt className="text-[11px] font-medium text-slate-500 transition group-hover:text-indigo-700 dark:text-slate-400 dark:group-hover:text-indigo-300">
+                      الأولويات ↗
+                    </dt>
+                    <dd className="text-sm font-bold text-indigo-600 dark:text-indigo-400">
+                      رتّب المذاكرة
+                    </dd>
+                  </button>
                 </div>
               </dl>
             )}
@@ -1314,12 +1698,19 @@ export function HomeView({
                 <>
                   <div className="h-7 w-px bg-slate-200/80 dark:bg-slate-800" aria-hidden="true" />
                   <div>
-                    <dt className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
-                      نقاط مهمة
-                    </dt>
-                    <dd className="font-num text-xl font-bold text-amber-600 dark:text-amber-400">
-                      {homeStats.totalImportant}
-                    </dd>
+                    <button
+                      type="button"
+                      onClick={() => onOpenImportant(null)}
+                      className="group -m-1.5 cursor-pointer rounded-xl p-1.5 text-right transition hover:bg-amber-50/80 dark:hover:bg-amber-950/30"
+                      title="افتح صفحة كل النقاط المهمة ومعلومات الامتحان"
+                    >
+                      <dt className="text-[11px] font-medium text-slate-500 transition group-hover:text-amber-700 dark:text-slate-400 dark:group-hover:text-amber-300">
+                        نقاط مهمة ↗
+                      </dt>
+                      <dd className="font-num text-xl font-bold text-amber-600 dark:text-amber-400">
+                        {homeStats.totalImportant}
+                      </dd>
+                    </button>
                   </div>
                 </>
               )}
@@ -2131,6 +2522,48 @@ export function HomeView({
             </div>
           )}
 
+          {user?.uid && !isGlobalSearchActive && (
+            <div
+              className={`mb-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3 py-2 text-xs ${
+                driveConnected
+                  ? 'border-emerald-200 bg-emerald-50/70 text-emerald-900 dark:border-emerald-800/60 dark:bg-emerald-950/30 dark:text-emerald-200'
+                  : 'border-indigo-200 bg-indigo-50/70 text-indigo-900 dark:border-indigo-800/60 dark:bg-indigo-950/30 dark:text-indigo-200'
+              }`}
+            >
+              <div className="flex items-center gap-2">
+                <Cloud className="h-4 w-4 shrink-0" />
+                <span className="font-semibold">
+                  {driveConnected
+                    ? 'التخزين السحابي مفعّل (Google Drive) — الملفات الجديدة بتتحفظ تلقائياً.'
+                    : 'اربط Google Drive لتخزين الصوت والسلايدات سحابياً وفتحها من أي جهاز.'}
+                </span>
+              </div>
+              <button
+                type="button"
+                disabled={syncingAllCloud}
+                onClick={handleConnectAndSyncCloud}
+                className={`inline-flex cursor-pointer items-center gap-1.5 rounded-lg px-3 py-1 text-[11px] font-bold text-white transition disabled:opacity-60 ${
+                  driveConnected
+                    ? 'bg-emerald-600 hover:bg-emerald-700'
+                    : 'bg-indigo-600 hover:bg-indigo-700'
+                }`}
+              >
+                {syncingAllCloud ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <RefreshCw className="h-3.5 w-3.5" />
+                )}
+                <span>
+                  {syncingAllCloud
+                    ? 'جاري المزامنة…'
+                    : driveConnected
+                    ? 'مزامنة الكل للسحابة'
+                    : 'تفعيل التخزين السحابي'}
+                </span>
+              </button>
+            </div>
+          )}
+
           {moveToast && (
             <div className="mb-3 inline-flex items-center gap-1.5 rounded-lg bg-emerald-50 px-3 py-1.5 text-xs font-bold text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300">
               <CheckCircle2 className="h-3.5 w-3.5" />
@@ -2279,6 +2712,8 @@ export function HomeView({
               )}
               <ul className="divide-y divide-slate-100 dark:divide-slate-800/80">
                 {filteredLectures.map((lec) => {
+                  const hasLocalAudio = localMediaIds.audioIds.has(lec.id);
+                  const hasLocalSlides = localMediaIds.slideIds.has(lec.id);
                   const statusTextClasses =
                     lec.status === 'done'
                       ? 'text-emerald-700 dark:text-emerald-400'
@@ -2507,6 +2942,46 @@ export function HomeView({
                               ) : null}
                               {lec.demo ? <span>· تجريبي</span> : null}
                             </span>
+                            {(lec.hasAudio !== false || lec.hasSlides !== false) && (
+                              <span className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px]">
+                                {lec.hasAudio !== false && (
+                                  lec.driveAudioFileId && verifiedDriveMap[lec.driveAudioFileId] === true ? (
+                                    <span className="inline-flex items-center gap-1 rounded-md bg-emerald-50 px-2 py-0.5 font-semibold text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300">
+                                      <Cloud className="h-3 w-3" />
+                                      الصوت: سحابي
+                                    </span>
+                                  ) : hasLocalAudio ? (
+                                    <span className="inline-flex items-center gap-1 rounded-md bg-sky-50 px-2 py-0.5 font-semibold text-sky-700 dark:bg-sky-950/40 dark:text-sky-300">
+                                      <FileAudio className="h-3 w-3" />
+                                      الصوت: محلي
+                                    </span>
+                                  ) : lec.driveAudioFileId ? (
+                                    <span className="inline-flex items-center gap-1 rounded-md bg-amber-50 px-2 py-0.5 font-semibold text-amber-800 dark:bg-amber-950/40 dark:text-amber-300">
+                                      <Cloud className="h-3 w-3" />
+                                      الصوت: بانتظار التحقق
+                                    </span>
+                                  ) : null
+                                )}
+                                {lec.hasSlides !== false && (
+                                  lec.driveSlidesFileId && verifiedDriveMap[lec.driveSlidesFileId] === true ? (
+                                    <span className="inline-flex items-center gap-1 rounded-md bg-emerald-50 px-2 py-0.5 font-semibold text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300">
+                                      <Cloud className="h-3 w-3" />
+                                      السلايدات: سحابية
+                                    </span>
+                                  ) : hasLocalSlides ? (
+                                    <span className="inline-flex items-center gap-1 rounded-md bg-sky-50 px-2 py-0.5 font-semibold text-sky-700 dark:bg-sky-950/40 dark:text-sky-300">
+                                      <FileText className="h-3 w-3" />
+                                      السلايدات: محلية
+                                    </span>
+                                  ) : lec.driveSlidesFileId ? (
+                                    <span className="inline-flex items-center gap-1 rounded-md bg-amber-50 px-2 py-0.5 font-semibold text-amber-800 dark:bg-amber-950/40 dark:text-amber-300">
+                                      <Cloud className="h-3 w-3" />
+                                      السلايدات: بانتظار التحقق
+                                    </span>
+                                  ) : null
+                                )}
+                              </span>
+                            )}
                           </button>
                         )}
                       </div>

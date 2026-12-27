@@ -153,15 +153,25 @@ export interface SharedLecturePayload {
   title: string;
   course: string;
   sectionMode: SectionMode;
+  slidesSourceType?: SlidesSourceType;
   slideCount: number;
   duration: number;
   hasAudio: boolean;
   hasSlides: boolean;
+  hasAudioFile?: boolean;
+  hasSlidesFile?: boolean;
+  audioUrl?: string;
+  slidesUrl?: string;
+  embeddedVideoCount?: number;
+  embeddedAudioCount?: number;
   importantCount: number;
   overview?: string;
   slideSummaries: SlideSummary[];
   segments: AnalyzedSegment[];
+  slideAssets?: PptSlideAsset[];
+  slideNotes?: Record<string, string>;
   studyKit?: StudyKit;
+  quality?: ExtractionQuality;
   createdAt: string;
   updatedAt?: string;
 }

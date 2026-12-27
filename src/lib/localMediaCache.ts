@@ -240,3 +240,41 @@ export async function deleteLocalSlides(lectureId: string): Promise<void> {
     // Ignore deletion error
   }
 }
+
+/**
+ * Fast key-only scan of local IndexedDB stores so the Home list can show accurate
+ * "محفوظ محلياً" badges without loading large media blobs into memory.
+ */
+export async function listLocalMediaAvailability(): Promise<{
+  audioIds: Set<string>;
+  slideIds: Set<string>;
+}> {
+  const audioIds = new Set<string>();
+  const slideIds = new Set<string>();
+  if (!isIndexedDbAvailable()) return { audioIds, slideIds };
+  try {
+    const db = await openMediaDb();
+    await new Promise<void>((resolve) => {
+      const tx = db.transaction([STORE_AUDIO, STORE_SLIDES], 'readonly');
+      const audioReq = tx.objectStore(STORE_AUDIO).getAllKeys();
+      const slideReq = tx.objectStore(STORE_SLIDES).getAllKeys();
+      audioReq.onsuccess = () => {
+        for (const k of audioReq.result || []) {
+          if (typeof k === 'string') audioIds.add(k);
+        }
+      };
+      slideReq.onsuccess = () => {
+        for (const k of slideReq.result || []) {
+          if (typeof k === 'string') slideIds.add(k);
+        }
+      };
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    });
+    db.close();
+  } catch {
+    // Ignore IndexedDB unavailability
+  }
+  return { audioIds, slideIds };
+}
+

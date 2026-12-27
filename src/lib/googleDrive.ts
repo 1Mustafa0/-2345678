@@ -24,14 +24,28 @@ function requireToken(uid?: string | null): string {
   return token;
 }
 
-function sanitizeAudioFileName(title: string, fallbackId: string): string {
+const verifiedFileCache = new Map<string, boolean>();
+
+export function isPdfFilename(name?: string | null): boolean {
+  return Boolean(name && /\.pdf$/i.test(name.trim()));
+}
+
+export function isPptxFilename(name?: string | null): boolean {
+  return Boolean(name && /\.(pptx|ppsx|potx|pptm|ppsm|potm|sldx|sldm|ppt|pps|pot)$/i.test(name.trim()));
+}
+
+function sanitizeAudioFileName(title: string, fallbackId: string, preferredName?: string): string {
+  const extMatch = preferredName?.match(/(\.[a-z0-9]{2,5})$/i);
+  const ext = extMatch ? extMatch[1].toLowerCase() : '.mp3';
   const clean = title
     .replace(/[\\/:*?"<>|\u0000-\u001F]+/g, ' ')
     .replace(/\s+/g, ' ')
     .trim()
-    .slice(0, 110);
+    .slice(0, 108);
   const base = clean || `lecture_${fallbackId.slice(0, 12)}`;
-  return base.toLowerCase().endsWith('.mp3') ? base : `${base}.mp3`;
+  return /\.(mp3|m4a|wav|aac|ogg|opus|flac|webm|mp4|mov|mkv|avi|3gp)$/i.test(base)
+    ? base
+    : `${base}${ext}`;
 }
 
 export function clearDriveFolderCache(): void {
@@ -123,12 +137,13 @@ export async function uploadAudioBlobToDrive(opts: {
   lectureId: string;
   title: string;
   blob: Blob;
+  originalName?: string;
   token?: string;
   onProgress?: (pct: number) => void;
 }): Promise<DriveUploadResult> {
   const token = opts.token || requireToken(opts.uid);
   const folderId = await ensureAppDriveFolder(opts.uid, token);
-  const fileName = sanitizeAudioFileName(opts.title, opts.lectureId);
+  const fileName = sanitizeAudioFileName(opts.title, opts.lectureId, opts.originalName);
   const mimeType = opts.blob.type || 'audio/mpeg';
 
   // Step 1: initiate resumable upload session
@@ -267,18 +282,23 @@ export async function deleteAudioFromDrive(
   throw new Error('تعذّر حذف الملف الصوتي من Google Drive.');
 }
 
-function sanitizeSlidesFileName(title: string, fallbackId: string): string {
+function sanitizeSlidesFileName(title: string, fallbackId: string, preferredName?: string): string {
+  const extMatch = preferredName?.match(/(\.[a-z0-9]{2,5})$/i);
+  const ext = extMatch ? extMatch[1].toLowerCase() : '.pdf';
   const clean = title
     .replace(/[\\/:*?"<>|\u0000-\u001F]+/g, ' ')
     .replace(/\s+/g, ' ')
     .trim()
-    .slice(0, 105);
+    .slice(0, 102);
   const base = clean || `slides_${fallbackId.slice(0, 12)}`;
-  return base.toLowerCase().endsWith('.pdf') ? base : `${base} — slides.pdf`;
+  if (/\.(pdf|pptx|ppsx|potx|pptm|ppsm|potm|sldx|sldm|ppt|pps|pot)$/i.test(base)) {
+    return base;
+  }
+  return ext === '.pdf' ? `${base} — slides.pdf` : `${base}${ext}`;
 }
 
 /**
- * Upload a lecture's slides PDF to the current user's own Google Drive folder
+ * Upload a lecture's slides file (PDF or original PPTX/PPT) to the current user's own Google Drive folder
  * using resumable upload so slides survive server restarts and sync across devices.
  */
 export async function uploadSlidesBlobToDrive(opts: {
@@ -286,13 +306,19 @@ export async function uploadSlidesBlobToDrive(opts: {
   lectureId: string;
   title: string;
   blob: Blob;
+  originalName?: string;
   token?: string;
   onProgress?: (pct: number) => void;
 }): Promise<DriveUploadResult> {
   const token = opts.token || requireToken(opts.uid);
   const folderId = await ensureAppDriveFolder(opts.uid, token);
-  const fileName = sanitizeSlidesFileName(opts.title, opts.lectureId);
-  const mimeType = opts.blob.type || 'application/pdf';
+  const fileName = sanitizeSlidesFileName(opts.title, opts.lectureId, opts.originalName);
+  const isPpt = isPptxFilename(fileName);
+  const mimeType =
+    opts.blob.type ||
+    (isPpt
+      ? 'application/vnd.openxmlformats-officedocument.presentationml.presentation'
+      : 'application/pdf');
 
   const initRes = await fetch(
     'https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&fields=id,name,size',
@@ -401,4 +427,48 @@ export async function downloadSlidesFromDrive(
     throw new Error('ملف السلايدات المحمّل من Google Drive فارغ.');
   }
   return blob;
+}
+
+export function clearDriveVerificationCache(fileId?: string): void {
+  if (fileId) verifiedFileCache.delete(fileId);
+  else verifiedFileCache.clear();
+}
+
+/**
+ * Live check against Google Drive API to verify a file really exists, is not trashed,
+ * and has non-zero size before ever displaying it as "محفوظ".
+ */
+export async function verifyDriveFileExists(
+  fileId: string,
+  uid?: string | null,
+  tokenOverride?: string,
+  opts?: { bypassCache?: boolean }
+): Promise<boolean> {
+  const cleanId = fileId.trim();
+  if (!cleanId) return false;
+  if (!opts?.bypassCache && verifiedFileCache.has(cleanId)) {
+    return verifiedFileCache.get(cleanId) === true;
+  }
+  const token = tokenOverride || requireToken(uid);
+  const res = await fetch(
+    `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(cleanId)}?fields=id,trashed,size`,
+    { headers: { Authorization: `Bearer ${token}` } }
+  );
+  if (res.status === 401) {
+    clearDriveAccessToken();
+    throw new DriveAuthError();
+  }
+  if (res.status === 404) {
+    verifiedFileCache.set(cleanId, false);
+    return false;
+  }
+  if (!res.ok) {
+    throw new Error('تعذّر التحقق من وجود الملف على Google Drive.');
+  }
+  const meta = (await res.json()) as { id?: string; trashed?: boolean; size?: string | number };
+  const exists = Boolean(
+    meta.id && !meta.trashed && (meta.size === undefined || Number(meta.size) > 0)
+  );
+  verifiedFileCache.set(cleanId, exists);
+  return exists;
 }

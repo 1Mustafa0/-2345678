@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
+import { getFfmpegPath, getFfprobePath } from './mediaBin.ts';
 
 export interface VideoSlideFrame {
   slide: number;
@@ -15,9 +16,15 @@ const THUMB_H = 36;
 const FRAME_BYTES = THUMB_W * THUMB_H;
 const MAX_VIDEO_SLIDES = 180;
 
+function resolveBin(cmd: string): string {
+  if (cmd === 'ffmpeg') return getFfmpegPath();
+  if (cmd === 'ffprobe') return getFfprobePath();
+  return cmd;
+}
+
 function runCapture(cmd: string, args: string[]): Promise<string> {
   return new Promise((resolve, reject) => {
-    const proc = spawn(cmd, args, { shell: false });
+    const proc = spawn(resolveBin(cmd), args, { shell: false });
     let out = '';
     let err = '';
     proc.stdout.on('data', (d: Buffer) => {
@@ -36,7 +43,7 @@ function runCapture(cmd: string, args: string[]): Promise<string> {
 
 function runOk(cmd: string, args: string[]): Promise<void> {
   return new Promise((resolve, reject) => {
-    const proc = spawn(cmd, args, { shell: false });
+    const proc = spawn(resolveBin(cmd), args, { shell: false });
     let err = '';
     proc.stderr.on('data', (d: Buffer) => {
       err += d.toString();
@@ -188,7 +195,7 @@ function sampleRawThumbnails(
   return new Promise((resolve, reject) => {
     const fpsFilter = `fps=1/${sampleIntervalSec},scale=${THUMB_W}:${THUMB_H},format=gray`;
     const proc = spawn(
-      'ffmpeg',
+      getFfmpegPath(),
       [
         '-nostdin',
         '-v',

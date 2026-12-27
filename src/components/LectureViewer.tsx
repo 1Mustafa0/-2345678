@@ -14,7 +14,7 @@ import {
   Copy,
   Download,
   FileText,
-  Film,
+  Highlighter,
   Keyboard,
   Languages,
   LayoutGrid,
@@ -52,9 +52,16 @@ import {
   saveCloudStudyKit,
   saveCloudSummaries,
   saveSharedLectureToCloud,
+  updateCloudLectureImportantCount,
   updateCloudLectureMeta,
 } from '../lib/cloudStore';
-import { attachAudioChunked, reprocessVideoChunked } from '../lib/chunkUpload';
+import { attachAudioChunked } from '../lib/chunkUpload';
+import {
+  FILE_DRIVE_STATUS_LABELS,
+  resolveStrictFileStatus,
+  uploadAndVerifyAudioToDrive,
+  uploadAndVerifySlidesToDrive,
+} from '../lib/driveSync';
 import {
   connectGoogleDrive,
   getDriveAccessToken,
@@ -66,8 +73,8 @@ import {
   DriveAuthError,
   downloadAudioFromDrive,
   downloadSlidesFromDrive,
-  uploadAudioBlobToDrive,
-  uploadSlidesBlobToDrive,
+  isPptxFilename,
+  verifyDriveFileExists,
 } from '../lib/googleDrive';
 import {
   buildLecturePlainText,
@@ -83,6 +90,7 @@ import {
   saveLocalAudio,
   saveLocalSlides,
 } from '../lib/localMediaCache';
+import { packSlideImagesToPdf } from '../lib/imagesToPdf';
 import { formatTime, loadPdfDocument } from '../lib/pdf';
 import {
   findHighlightRanges,
@@ -112,6 +120,7 @@ interface LectureViewerProps {
   user: User | null;
   initialSlide?: number | null;
   initialTime?: number | null;
+  initialAutoPlay?: boolean;
   theme: Theme;
   onToggleTheme: () => void;
   onBack: () => void;
@@ -131,6 +140,7 @@ export function LectureViewer({
   user,
   initialSlide,
   initialTime,
+  initialAutoPlay = false,
   theme,
   onToggleTheme,
   onBack,
@@ -139,14 +149,18 @@ export function LectureViewer({
   const [notFound, setNotFound] = useState(false);
   const [reconnecting, setReconnecting] = useState(false);
   const [pdfDoc, setPdfDoc] = useState<PDFDocumentProxy | null>(null);
+  const [pdfLoadError, setPdfLoadError] = useState(false);
+  const [pdfRetryKey, setPdfRetryKey] = useState(0);
+  const [searchBarOpen, setSearchBarOpen] = useState(false);
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState('');
   const [savingTitle, setSavingTitle] = useState(false);
-  const [suggestingTitle, setSuggestingTitle] = useState(false);
+  const autoTitleAttemptedRef = useRef<string | null>(null);
   const [shareModalOpen, setShareModalOpen] = useState(false);
   const [shareBusy, setShareBusy] = useState(false);
   const [shareError, setShareError] = useState('');
   const [shareLinkCopied, setShareLinkCopied] = useState(false);
+  const [shareIncludeNotes, setShareIncludeNotes] = useState(false);
 
   // Study controls
   const [viewMode, setViewMode] = useState<ViewMode>('both');
@@ -189,11 +203,6 @@ export function LectureViewer({
   const [attachLabel, setAttachLabel] = useState('');
   const [attachError, setAttachError] = useState('');
   const attachInputRef = useRef<HTMLInputElement | null>(null);
-  const [reuploadingVideo, setReuploadingVideo] = useState(false);
-  const [reuploadProgress, setReuploadProgress] = useState<number | null>(null);
-  const [reuploadLabel, setReuploadLabel] = useState('');
-  const [reuploadError, setReuploadError] = useState('');
-  const reuploadVideoInputRef = useRef<HTMLInputElement | null>(null);
   const [printBookletActive, setPrintBookletActive] = useState(false);
 
   const [generatingSummaries, setGeneratingSummaries] = useState(false);
@@ -221,6 +230,7 @@ export function LectureViewer({
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const audioRetriedRef = useRef(false);
   const pendingSeekRef = useRef<number | null>(null);
+  const pendingAutoPlayRef = useRef(false);
   const segRefs = useRef<(HTMLSpanElement | null)[]>([]);
   const stageTranscriptScrollRef = useRef<HTMLDivElement | null>(null);
   const timelineUpdaterRef = useRef<((time: number) => void) | null>(null);
@@ -255,16 +265,25 @@ export function LectureViewer({
   const driveSlidesAutoDownloadAttemptedRef = useRef<string | null>(null);
   const driveSlidesObjectUrlRef = useRef<string | null>(null);
   const attachSlidesInputRef = useRef<HTMLInputElement | null>(null);
+  const [verifiedDriveMap, setVerifiedDriveMap] = useState<Record<string, boolean>>({});
+  const verifiedDriveCheckedRef = useRef<Set<string>>(new Set());
 
   const [cloudSyncState, setCloudSyncState] = useState<'idle' | 'syncing' | 'synced' | 'error'>('idle');
   const [cloudSyncError, setCloudSyncError] = useState<string>('');
   const [cloudSyncCounts, setCloudSyncCounts] = useState<{
     segmentsSaved: number;
     summariesSaved: number;
+    summariesFailed?: number;
     slideTextsSaved: number;
+    notesSaved?: number;
+    studyKitSaved?: boolean;
+    verified?: boolean;
+    warnings?: string[];
   } | null>(null);
   const cloudSyncedRef = useRef<string | null>(null);
   const cloudMetaLoadedRef = useRef<string | null>(null);
+  const slideOverridesSafeRef = useRef<boolean>(false);
+  const importantOverridesSafeRef = useRef<boolean>(false);
   const hasAudio = lecture?.result?.hasAudio !== false && lecture?.hasAudio !== false;
   const hasSlides = lecture?.result?.hasSlides !== false && lecture?.hasSlides !== false;
   const slidesSourceType = lecture?.result?.slidesSourceType || lecture?.slidesSourceType || 'pdf';
@@ -298,6 +317,25 @@ export function LectureViewer({
     },
     [lectureId, lecture?.mediaToken, lecture?.mediaTokenExp]
   );
+
+  const signedMediaFileUrl = useCallback(
+    (filename: string) => {
+      const base = `/files/${encodeURIComponent(lectureId)}/media/${encodeURIComponent(filename)}`;
+      if (lecture?.mediaToken && lecture?.mediaTokenExp) {
+        return `${base}?t=${encodeURIComponent(lecture.mediaToken)}&exp=${encodeURIComponent(String(lecture.mediaTokenExp))}`;
+      }
+      return base;
+    },
+    [lectureId, lecture?.mediaToken, lecture?.mediaTokenExp]
+  );
+
+  const serverRenderedSlideAssets = useMemo(() => {
+    if (isCloudOnly || !lecture?.result?.slideAssets?.length) return [];
+    return lecture.result.slideAssets
+      .filter((a) => Boolean(a.renderedImage))
+      .slice()
+      .sort((a, b) => a.slide - b.slide);
+  }, [isCloudOnly, lecture?.result?.slideAssets]);
 
   const fetchLecture = useCallback(async () => {
     try {
@@ -336,25 +374,34 @@ export function LectureViewer({
       setNotFound(false);
       setLecture(data);
       document.title = `${data.title} · ملخص المحاضرات`;
-      // Auto-sync finished lecture (metadata + summaries + sourceText + full transcript chunks) into Firestore.
+      // Auto-sync finished lecture (metadata + summaries + sourceText + full transcript chunks + studyKit + notes)
+      // Re-run whenever content counts change so later-generated parts never stay unsaved.
+      const syncSignature = `${data.id}:done:${data.result?.segments?.length || 0}:${data.result?.slideSummaries?.length || 0}:${data.result?.studyKit ? (data.result.studyKit.quiz?.length || 0) + (data.result.studyKit.flashcards?.length || 0) : 0}`;
       if (
         user?.uid &&
         data.status === 'done' &&
         data.result &&
-        cloudSyncedRef.current !== `${data.id}:done`
+        cloudSyncedRef.current !== syncSignature
       ) {
-        cloudSyncedRef.current = `${data.id}:done`;
+        cloudSyncedRef.current = syncSignature;
         setCloudSyncState('syncing');
         setCloudSyncError('');
         saveCloudLecture(user.uid, data)
           .then((counts) => {
-            setCloudSyncState('synced');
             setCloudSyncCounts(counts);
+            if (!counts.verified || counts.warnings.length > 0) {
+              setCloudSyncState('error');
+              setCloudSyncError(counts.warnings.join(' · ') || 'تعذّر تأكيد حفظ كل أجزاء المحاضرة.');
+            } else {
+              setCloudSyncState('synced');
+            }
             setLecture((prev) =>
               prev && prev.id === data.id
                 ? {
                     ...prev,
                     hasTranscript: counts.segmentsSaved > 0 || prev.hasTranscript,
+                    hasSummaries: counts.summariesSaved > 0 || prev.hasSummaries,
+                    hasStudyKit: counts.studyKitSaved || prev.hasStudyKit,
                   }
                 : prev
             );
@@ -365,7 +412,7 @@ export function LectureViewer({
             setCloudSyncError(
               err instanceof Error && err.message.includes('permission')
                 ? 'مرفوض من صلاحيات السحابة — تأكد من تسجيل الدخول بحسابك الموثّق.'
-                : 'تعذّر حفظ التفريغ في السحابة — جرّب إعادة المحاولة.'
+                : 'تعذّر حفظ المحاضرة في السحابة — جرّب إعادة المحاولة.'
             );
           });
       }
@@ -410,6 +457,8 @@ export function LectureViewer({
     setMarkImportantMode(false);
     slideOverridesRef.current = {};
     importantOverridesRef.current = {};
+    slideOverridesSafeRef.current = false;
+    importantOverridesSafeRef.current = false;
     cloudMetaLoadedRef.current = null;
     driveMetaLoadedRef.current = null;
     localCacheCheckedRef.current = null;
@@ -427,6 +476,7 @@ export function LectureViewer({
     setDriveSlidesError('');
     audioRetriedRef.current = false;
     pendingSeekRef.current = null;
+    pendingAutoPlayRef.current = false;
     cloudSyncedRef.current = null;
     setCloudSyncState('idle');
     setCloudSyncError('');
@@ -467,17 +517,33 @@ export function LectureViewer({
     }
 
     cloudMetaLoadedRef.current = lecture.id;
-    Promise.all([
-      loadCloudSlideNotes(user.uid, lecture.id).catch(() => ({} as Record<string, string>)),
-      loadCloudSlideOverrides(user.uid, lecture.id).catch(() => ({} as Record<string, number>)),
-      loadCloudImportantOverrides(user.uid, lecture.id).catch(() => ({} as Record<string, number>)),
-    ]).then(([cloudNotes, cloudOverrides, cloudImportant]) => {
+    Promise.allSettled([
+      loadCloudSlideNotes(user.uid, lecture.id),
+      loadCloudSlideOverrides(user.uid, lecture.id),
+      loadCloudImportantOverrides(user.uid, lecture.id),
+    ]).then(([notesRes, overridesRes, importantRes]) => {
+      const cloudNotes = notesRes.status === 'fulfilled' ? notesRes.value : {};
+      const cloudOverrides = overridesRes.status === 'fulfilled' ? overridesRes.value : {};
+      const cloudImportant = importantRes.status === 'fulfilled' ? importantRes.value : {};
+
+      // Track whether overrides loaded cleanly so a failed read never lets a later write wipe existing cloud edits.
+      slideOverridesSafeRef.current = overridesRes.status === 'fulfilled';
+      importantOverridesSafeRef.current = importantRes.status === 'fulfilled';
+
+      if (notesRes.status === 'rejected' || overridesRes.status === 'rejected' || importantRes.status === 'rejected') {
+        setCloudSyncError('تعذّر تحميل بعض الملاحظات أو التعديلات المحفوظة من السحابة.');
+      }
+
       if (Object.keys(cloudNotes).length > 0) {
         setSlideNotes((prev) => ({ ...cloudNotes, ...prev }));
       }
-      if (Object.keys(cloudOverrides).length > 0 || Object.keys(cloudImportant).length > 0) {
+      if (overridesRes.status === 'fulfilled' && Object.keys(cloudOverrides).length > 0) {
         slideOverridesRef.current = cloudOverrides;
+      }
+      if (importantRes.status === 'fulfilled' && Object.keys(cloudImportant).length > 0) {
         importantOverridesRef.current = cloudImportant;
+      }
+      if (Object.keys(cloudOverrides).length > 0 || Object.keys(cloudImportant).length > 0) {
         setLecture((prev) => {
           if (!prev || !prev.result || !prev.result.segments.length) return prev;
           const maxS = Math.max(1, prev.result.slideCount || 1);
@@ -516,7 +582,7 @@ export function LectureViewer({
   // Hydrate driveAudioFileId/driveAudioName and driveSlidesFileId/driveSlidesName from owner's Firestore record
   useEffect(() => {
     if (!lecture || lecture.status !== 'done' || !user?.uid) return;
-    if (lecture.driveAudioFileId && (!hasSlides || isPptSlides || lecture.driveSlidesFileId)) {
+    if (lecture.driveAudioFileId && (!hasSlides || lecture.driveSlidesFileId)) {
       driveMetaLoadedRef.current = lecture.id;
       return;
     }
@@ -552,7 +618,6 @@ export function LectureViewer({
     lecture?.driveAudioFileId,
     lecture?.driveSlidesFileId,
     hasSlides,
-    isPptSlides,
     user?.uid,
   ]);
 
@@ -631,33 +696,28 @@ export function LectureViewer({
           throw new Error('ملف الصوت مش متاح حالياً للرفع إلى Google Drive.');
         }
 
-        const uploaded = await uploadAudioBlobToDrive({
+        const uploaded = await uploadAndVerifyAudioToDrive({
           uid: user.uid,
           lectureId: lecture.id,
           title: lecture.title || 'lecture',
           blob: audioBlob,
           token,
+          lectureStub: {
+            id: lecture.id,
+            title: lecture.title || 'محاضرة بدون عنوان',
+            course: lecture.course,
+            status: lecture.status,
+            slidesSourceType: lecture.slidesSourceType,
+            sectionMode: lecture.sectionMode,
+            slideCount: lecture.slideCount ?? 0,
+            hasAudio: lecture.hasAudio !== false,
+            hasSlides: lecture.hasSlides !== false,
+          },
           onProgress: (pct) => setDriveProgress(pct),
         });
 
-        try {
-          await saveCloudLectureDriveAudio(
-            user.uid,
-            lecture.id,
-            uploaded.fileId,
-            uploaded.fileName
-          );
-        } catch {
-          // Ensure parent Firestore lecture document exists, then retry saving the Drive link.
-          await saveCloudLecture(user.uid, lecture);
-          await saveCloudLectureDriveAudio(
-            user.uid,
-            lecture.id,
-            uploaded.fileId,
-            uploaded.fileName
-          );
-        }
-
+        verifiedDriveCheckedRef.current.add(uploaded.fileId);
+        setVerifiedDriveMap((prev) => ({ ...prev, [uploaded.fileId]: true }));
         setLecture((prev) =>
           prev && prev.id === lecture.id
             ? {
@@ -668,7 +728,7 @@ export function LectureViewer({
             : prev
         );
         if (!opts?.silent) {
-          flashToast('تم حفظ الصوت في Google Drive الخاص بك');
+          flashToast('تم حفظ الصوت في Google Drive والتأكد منه في Firestore');
         }
       } catch (err) {
         const code = (err as { code?: string })?.code || '';
@@ -751,7 +811,8 @@ export function LectureViewer({
     [lecture, user?.uid, user?.email, driveSyncState, flashToast]
   );
 
-  // Auto-backup finished lecture audio into the signed-in user's own Google Drive once per session.
+  // Automatically back up finished lecture audio to Google Drive (verified with Drive + Firestore read-back)
+  // whenever Drive is connected. Local IndexedDB cache remains active alongside cloud storage.
   useEffect(() => {
     if (!lecture || lecture.status !== 'done' || !hasAudio || !user?.uid) return;
     if (!driveConnected || lecture.driveAudioFileId) return;
@@ -762,7 +823,7 @@ export function LectureViewer({
     driveAutoUploadAttemptedRef.current = lecture.id;
     const timer = window.setTimeout(() => {
       handleSaveToDrive({ silent: true }).catch(() => {});
-    }, 2000);
+    }, 1800);
     return () => window.clearTimeout(timer);
   }, [
     lecture?.id,
@@ -823,20 +884,54 @@ export function LectureViewer({
     return () => window.clearTimeout(timer);
   }, [lecture, reconnecting, notFound, fetchLecture]);
 
-  // Cache server slides.pdf into IndexedDB automatically so slides survive container resets on this browser.
+  // Cache server slides.pdf OR auto-pack PPTX rendered slide images into a PDF in local IndexedDB
+  // automatically right after extraction finishes so slides survive server restarts without Drive.
   useEffect(() => {
-    if (!lecture || lecture.status !== 'done' || !hasSlides || isPptSlides || isCloudOnly) return;
-    const url = signedFileUrl('slides.pdf');
-    if (!url) return;
-    const timer = window.setTimeout(() => {
-      cacheSlidesFromUrl(lecture.id, url, `${lecture.title || 'slides'}.pdf`).catch(() => {});
-    }, 1000);
-    return () => window.clearTimeout(timer);
-  }, [lecture?.id, lecture?.status, lecture?.title, hasSlides, isPptSlides, isCloudOnly, signedFileUrl]);
+    if (!lecture || lecture.status !== 'done' || !hasSlides || isCloudOnly) return;
+    if (!isPptSlides) {
+      const url = signedFileUrl('slides.pdf');
+      if (!url) return;
+      const timer = window.setTimeout(() => {
+        cacheSlidesFromUrl(lecture.id, url, `${lecture.title || 'slides'}.pdf`).catch(() => {});
+      }, 800);
+      return () => window.clearTimeout(timer);
+    }
+    if (serverRenderedSlideAssets.length === 0) return;
+    let cancelled = false;
+    const timer = window.setTimeout(async () => {
+      try {
+        const existing = await getLocalSlides(lecture.id);
+        if (existing?.blob && existing.blob.size > 0) return;
+        const urls = serverRenderedSlideAssets
+          .map((a) => (a.renderedImage ? signedMediaFileUrl(a.renderedImage) : ''))
+          .filter(Boolean);
+        if (!urls.length || cancelled) return;
+        const pdfBlob = await packSlideImagesToPdf(urls);
+        if (cancelled || !pdfBlob || pdfBlob.size === 0) return;
+        await saveLocalSlides(lecture.id, pdfBlob, `${lecture.title || 'slides'}.pdf`);
+      } catch {
+        // Silent background local cache — never interrupt reading
+      }
+    }, 1200);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [
+    lecture?.id,
+    lecture?.status,
+    lecture?.title,
+    hasSlides,
+    isPptSlides,
+    isCloudOnly,
+    signedFileUrl,
+    signedMediaFileUrl,
+    serverRenderedSlideAssets,
+  ]);
 
-  // Fallback to IndexedDB cached slides PDF when lecture is cloud-only (or server file is gone).
+  // Fallback to IndexedDB cached slides PDF when lecture is cloud-only (supports both PDF and PPTX).
   useEffect(() => {
-    if (!lecture || lecture.status !== 'done' || !hasSlides || isPptSlides || !isCloudOnly) return;
+    if (!lecture || lecture.status !== 'done' || !hasSlides || !isCloudOnly) return;
     let active = true;
     let objectUrl: string | null = null;
     getLocalSlides(lecture.id).then((rec) => {
@@ -850,11 +945,11 @@ export function LectureViewer({
       active = false;
       if (objectUrl) URL.revokeObjectURL(objectUrl);
     };
-  }, [lecture?.id, lecture?.status, hasSlides, isPptSlides, isCloudOnly]);
+  }, [lecture?.id, lecture?.status, hasSlides, isCloudOnly]);
 
   const handleSaveSlidesToDrive = useCallback(
     async (opts?: { silent?: boolean; blobOverride?: Blob }) => {
-      if (!lecture || !user?.uid || !hasSlides || isPptSlides) return;
+      if (!lecture || !user?.uid || !hasSlides) return;
       if (driveSlidesSyncState !== 'idle') return;
       setDriveSlidesError('');
       try {
@@ -871,7 +966,7 @@ export function LectureViewer({
           const localRec = await getLocalSlides(lecture.id);
           if (localRec?.blob && localRec.blob.size > 0) {
             pdfBlob = localRec.blob;
-          } else if (!isCloudOnly) {
+          } else if (!isCloudOnly && !isPptSlides) {
             const url = signedFileUrl('slides.pdf');
             if (url) {
               const res = await fetch(url);
@@ -883,28 +978,48 @@ export function LectureViewer({
                 }
               }
             }
+          } else if (!isCloudOnly && isPptSlides && serverRenderedSlideAssets.length > 0) {
+            const urls = serverRenderedSlideAssets
+              .map((a) => (a.renderedImage ? signedMediaFileUrl(a.renderedImage) : ''))
+              .filter(Boolean);
+            if (urls.length > 0) {
+              pdfBlob = await packSlideImagesToPdf(urls, (pct) => {
+                setDriveSlidesProgress(Math.max(5, Math.min(55, Math.round(pct * 0.55))));
+              });
+              saveLocalSlides(lecture.id, pdfBlob, `${lecture.title || 'slides'}.pdf`).catch(() => {});
+            }
           }
         }
         if (!pdfBlob || pdfBlob.size === 0) {
-          throw new Error('ملف السلايدات (PDF) مش متاح حالياً للرفع إلى Google Drive.');
+          throw new Error('ملف السلايدات (PDF) أو صور السلايدات مش متاحة حالياً للرفع إلى Google Drive.');
         }
 
-        const uploaded = await uploadSlidesBlobToDrive({
+        const packedFromImages = isPptSlides && !isCloudOnly && !opts?.blobOverride;
+        const uploaded = await uploadAndVerifySlidesToDrive({
           uid: user.uid,
           lectureId: lecture.id,
           title: lecture.title || 'slides',
           blob: pdfBlob,
           token,
-          onProgress: (pct) => setDriveSlidesProgress(pct),
+          lectureStub: {
+            id: lecture.id,
+            title: lecture.title || 'محاضرة بدون عنوان',
+            course: lecture.course,
+            status: lecture.status,
+            slidesSourceType: lecture.slidesSourceType,
+            sectionMode: lecture.sectionMode,
+            slideCount: lecture.slideCount ?? 0,
+            hasAudio: lecture.hasAudio !== false,
+            hasSlides: lecture.hasSlides !== false,
+          },
+          onProgress: (pct) =>
+            setDriveSlidesProgress(
+              packedFromImages ? Math.min(100, 55 + Math.round(pct * 0.45)) : pct
+            ),
         });
 
-        try {
-          await saveCloudLectureDriveSlides(user.uid, lecture.id, uploaded.fileId, uploaded.fileName);
-        } catch {
-          await saveCloudLecture(user.uid, lecture);
-          await saveCloudLectureDriveSlides(user.uid, lecture.id, uploaded.fileId, uploaded.fileName);
-        }
-
+        verifiedDriveCheckedRef.current.add(uploaded.fileId);
+        setVerifiedDriveMap((prev) => ({ ...prev, [uploaded.fileId]: true }));
         setLecture((prev) =>
           prev && prev.id === lecture.id
             ? {
@@ -915,7 +1030,7 @@ export function LectureViewer({
             : prev
         );
         if (!opts?.silent) {
-          flashToast('تم حفظ السلايدات في Google Drive الخاص بك');
+          flashToast('تم حفظ صور السلايدات في Google Drive والتأكد منها في Firestore');
         }
       } catch (err) {
         const code = (err as { code?: string })?.code || '';
@@ -935,7 +1050,19 @@ export function LectureViewer({
         setDriveSlidesProgress(0);
       }
     },
-    [lecture, user?.uid, user?.email, hasSlides, isPptSlides, isCloudOnly, driveSlidesSyncState, signedFileUrl, flashToast]
+    [
+      lecture,
+      user?.uid,
+      user?.email,
+      hasSlides,
+      isPptSlides,
+      isCloudOnly,
+      driveSlidesSyncState,
+      signedFileUrl,
+      signedMediaFileUrl,
+      serverRenderedSlideAssets,
+      flashToast,
+    ]
   );
 
   const handleLoadSlidesFromDrive = useCallback(
@@ -953,11 +1080,26 @@ export function LectureViewer({
         setDriveSlidesProgress(30);
         const blob = await downloadSlidesFromDrive(lecture.driveSlidesFileId, user.uid, token);
         setDriveSlidesProgress(85);
-        await saveLocalSlides(
-          lecture.id,
-          blob,
-          lecture.driveSlidesName || `${lecture.title || 'slides'}.pdf`
-        );
+        const driveFileName = lecture.driveSlidesName || `${lecture.title || 'slides'}.pdf`;
+        const isPptBlob =
+          isPptxFilename(driveFileName) ||
+          /presentation|powerpoint/i.test(blob.type || '');
+        if (isPptBlob) {
+          // Do NOT feed .pptx/.ppt backups into pdf.js — trigger a clean file download instead.
+          if (!opts?.silent) {
+            const dlUrl = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = dlUrl;
+            a.download = driveFileName;
+            document.body.appendChild(a);
+            a.click();
+            a.remove();
+            window.setTimeout(() => URL.revokeObjectURL(dlUrl), 10000);
+            flashToast('تم تحميل ملف PowerPoint الأصلي من Google Drive');
+          }
+          return;
+        }
+        await saveLocalSlides(lecture.id, blob, driveFileName);
         if (driveSlidesObjectUrlRef.current) {
           URL.revokeObjectURL(driveSlidesObjectUrlRef.current);
         }
@@ -1004,7 +1146,7 @@ export function LectureViewer({
         const objectUrl = URL.createObjectURL(file);
         driveSlidesObjectUrlRef.current = objectUrl;
         setLocalSlidesUrl(objectUrl);
-        flashToast('تم إرفاق السلايدات وحفظها على المتصفح');
+        flashToast('تم إرفاق السلايدات وحفظها محلياً');
         if (user?.uid && hasDriveAccessToken(user.uid)) {
           handleSaveSlidesToDrive({ silent: true, blobOverride: file }).catch(() => {});
         }
@@ -1015,18 +1157,20 @@ export function LectureViewer({
     [lecture, user?.uid, flashToast, handleSaveSlidesToDrive]
   );
 
-  // Auto-backup PDF slides to the user's own Google Drive when Drive is connected.
+  // Automatically back up PDF slides (or packed PPTX slide images) to Google Drive (verified with Drive + Firestore read-back)
+  // whenever Drive is connected. Local IndexedDB cache remains active alongside cloud storage.
   useEffect(() => {
-    if (!lecture || lecture.status !== 'done' || !hasSlides || isPptSlides || !user?.uid) return;
+    if (!lecture || lecture.status !== 'done' || !hasSlides || !user?.uid) return;
     if (!driveConnected || lecture.driveSlidesFileId) return;
     if (driveMetaLoadedRef.current !== lecture.id) return;
     if (isCloudOnly && !localSlidesUrl) return;
+    if (!isCloudOnly && isPptSlides && serverRenderedSlideAssets.length === 0) return;
     if (driveSlidesAutoUploadAttemptedRef.current === lecture.id) return;
     if (driveSlidesSyncState !== 'idle') return;
     driveSlidesAutoUploadAttemptedRef.current = lecture.id;
     const timer = window.setTimeout(() => {
       handleSaveSlidesToDrive({ silent: true }).catch(() => {});
-    }, 2800);
+    }, 2400);
     return () => window.clearTimeout(timer);
   }, [
     lecture?.id,
@@ -1036,6 +1180,7 @@ export function LectureViewer({
     isPptSlides,
     isCloudOnly,
     localSlidesUrl,
+    serverRenderedSlideAssets.length,
     user?.uid,
     driveConnected,
     driveSlidesSyncState,
@@ -1044,7 +1189,7 @@ export function LectureViewer({
 
   // Auto-restore PDF slides from the user's Google Drive when missing on server & browser cache.
   useEffect(() => {
-    if (!lecture || lecture.status !== 'done' || !hasSlides || isPptSlides || !user?.uid) return;
+    if (!lecture || lecture.status !== 'done' || !hasSlides || !user?.uid) return;
     if (!isCloudOnly || !lecture.driveSlidesFileId || !driveConnected) return;
     if (localSlidesUrl || localSlidesCacheCheckedRef.current !== lecture.id) return;
     if (driveSlidesAutoDownloadAttemptedRef.current === lecture.id) return;
@@ -1056,7 +1201,6 @@ export function LectureViewer({
     lecture?.status,
     lecture?.driveSlidesFileId,
     hasSlides,
-    isPptSlides,
     isCloudOnly,
     localSlidesUrl,
     user?.uid,
@@ -1065,51 +1209,118 @@ export function LectureViewer({
     handleLoadSlidesFromDrive,
   ]);
 
-  // Load PDF from server when available, or from IndexedDB/Drive blob URL on cloud-only lectures.
+  // Live-verify recorded Drive file IDs whenever Drive is connected so badges strictly reflect reality.
   useEffect(() => {
-    if (!lecture || lecture.status !== 'done' || !hasSlides || isPptSlides) return;
-    const pdfUrl = isCloudOnly ? localSlidesUrl : signedFileUrl('slides.pdf');
+    if (!driveConnected || !user?.uid || !lecture) return;
+    const token = getDriveAccessToken(user.uid);
+    if (!token) return;
+    const ids = [lecture.driveAudioFileId, lecture.driveSlidesFileId].filter(
+      (id): id is string => Boolean(id && !verifiedDriveCheckedRef.current.has(id))
+    );
+    if (!ids.length) return;
+    for (const id of ids) verifiedDriveCheckedRef.current.add(id);
+
+    let cancelled = false;
+    (async () => {
+      const next: Record<string, boolean> = {};
+      for (const id of ids) {
+        if (cancelled) break;
+        try {
+          next[id] = await verifyDriveFileExists(id, user.uid, token);
+        } catch (err) {
+          verifiedDriveCheckedRef.current.delete(id);
+          if (err instanceof DriveAuthError) break;
+        }
+      }
+      if (!cancelled && Object.keys(next).length > 0) {
+        setVerifiedDriveMap((prev) => ({ ...prev, ...next }));
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [driveConnected, user?.uid, lecture?.id, lecture?.driveAudioFileId, lecture?.driveSlidesFileId]);
+
+  const driveIsPptxBackup = isPptxFilename(lecture?.driveSlidesName);
+
+  // Load PDF from server when available, or from IndexedDB/Drive blob URL on cloud-only lectures.
+  // Never pass a .pptx backup to pdf.js.
+  useEffect(() => {
+    if (!lecture || lecture.status !== 'done' || !hasSlides) return;
+    if (!isCloudOnly && isPptSlides && !localSlidesUrl) return;
+    if (isCloudOnly && driveIsPptxBackup && !localSlidesUrl) return;
+    const pdfUrl = isCloudOnly || isPptSlides ? localSlidesUrl : signedFileUrl('slides.pdf');
     if (!pdfUrl) return;
     let active = true;
     let cleanupPdf: (() => Promise<void>) | null = null;
-    loadPdfDocument(pdfUrl)
+    setPdfLoadError(false);
+    const loadUrl =
+      pdfRetryKey > 0 && !pdfUrl.startsWith('blob:')
+        ? `${pdfUrl}${pdfUrl.includes('?') ? '&' : '?'}r=${pdfRetryKey}`
+        : pdfUrl;
+    loadPdfDocument(loadUrl)
       .then(({ pdf, destroy }) => {
         if (!active) {
           destroy().catch(() => {});
           return;
         }
         cleanupPdf = destroy;
+        setPdfLoadError(false);
         setPdfDoc(pdf);
       })
       .catch(() => {
-        // leave slides area graceful if PDF cannot load
+        if (active) setPdfLoadError(true);
       });
     return () => {
       active = false;
       cleanupPdf?.().catch(() => {});
     };
-  }, [lecture?.status, hasSlides, isPptSlides, isCloudOnly, localSlidesUrl, signedFileUrl]);
+  }, [
+    lecture?.status,
+    hasSlides,
+    isPptSlides,
+    isCloudOnly,
+    driveIsPptxBackup,
+    localSlidesUrl,
+    signedFileUrl,
+    pdfRetryKey,
+  ]);
 
-  // Apply deep link from global search (?slide=N&t=SECONDS)
-  useEffect(() => {
-    if (deepLinkApplied || !lecture || lecture.status !== 'done') return;
-    if (!initialSlide && typeof initialTime !== 'number') {
-      setDeepLinkApplied(true);
-      return;
-    }
-    const timer = window.setTimeout(() => {
-      if (initialSlide) {
-        setCurrentSlide(initialSlide);
-        const el = document.getElementById(`s${initialSlide}`);
-        el?.scrollIntoView({ block: 'start', behavior: 'smooth' });
-      }
-      if (hasAudio && typeof initialTime === 'number' && audioRef.current) {
-        audioRef.current.currentTime = initialTime;
-      }
-      setDeepLinkApplied(true);
-    }, 250);
-    return () => window.clearTimeout(timer);
-  }, [deepLinkApplied, lecture, initialSlide, initialTime, hasAudio]);
+  const audioDriveStatus = resolveStrictFileStatus({
+    needed: Boolean(hasAudio),
+    fileId: lecture?.driveAudioFileId,
+    verifiedMap: verifiedDriveMap,
+    runtimeOverride:
+      driveSyncState === 'uploading'
+        ? 'uploading'
+        : driveError
+        ? 'failed'
+        : undefined,
+  });
+
+  const slidesDriveStatus = resolveStrictFileStatus({
+    needed: Boolean(hasSlides),
+    fileId: lecture?.driveSlidesFileId,
+    verifiedMap: verifiedDriveMap,
+    runtimeOverride:
+      driveSlidesSyncState === 'uploading'
+        ? 'uploading'
+        : driveSlidesError
+        ? 'failed'
+        : undefined,
+  });
+
+  const slidePdfStatus: 'loading' | 'ready' | 'error' | 'missing' = pdfDoc
+    ? 'ready'
+    : pdfLoadError
+    ? 'error'
+    : driveSlidesSyncState === 'downloading'
+    ? 'loading'
+    : isCloudOnly && !localSlidesUrl
+    ? 'missing'
+    : isPptSlides && !localSlidesUrl
+    ? 'missing'
+    : 'loading';
 
   // Keyboard shortcuts for audio playback (Space, ArrowLeft/Right ±5s, M mute, [ / ] speed)
   useEffect(() => {
@@ -1495,6 +1706,75 @@ export function LectureViewer({
     }
   }, []);
 
+  // Apply deep link from global search or Important Points (?slide=N&t=SECONDS&autoplay=1)
+  useEffect(() => {
+    if (deepLinkApplied || !lecture || lecture.status !== 'done') return;
+    if (!initialSlide && typeof initialTime !== 'number') {
+      setDeepLinkApplied(true);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      if (initialSlide) {
+        setCurrentSlide(initialSlide);
+        const el = document.getElementById(`s${initialSlide}`);
+        el?.scrollIntoView({ block: 'start', behavior: 'smooth' });
+      }
+      if (typeof initialTime === 'number') {
+        const segs = lecture.result?.segments || [];
+        let matchedIdx = -1;
+        let bestDiff = Infinity;
+        for (let i = 0; i < segs.length; i++) {
+          const diff = Math.abs(Number(segs[i].start || 0) - initialTime);
+          if (diff < bestDiff) {
+            bestDiff = diff;
+            matchedIdx = i;
+          }
+        }
+        if (matchedIdx >= 0 && bestDiff <= 5) {
+          const prev = activeIndexRef.current;
+          activeIndexRef.current = matchedIdx;
+          applyDomActiveHighlight(prev, matchedIdx);
+          if (segRefs.current[matchedIdx]) {
+            scrollSegmentSmart(matchedIdx);
+          } else {
+            pendingScrollIdxRef.current = matchedIdx;
+          }
+          startTransition(() => setActiveIndex(matchedIdx));
+        }
+        timelineUpdaterRef.current?.(initialTime);
+      }
+      if (hasAudio && typeof initialTime === 'number') {
+        const audio = audioRef.current;
+        if (audio) {
+          if (audio.readyState === 0) {
+            pendingSeekRef.current = initialTime;
+            pendingAutoPlayRef.current = Boolean(initialAutoPlay);
+            audio.load();
+          } else {
+            audio.currentTime = initialTime;
+            if (initialAutoPlay) {
+              audio.play().catch(() => {});
+            }
+          }
+        } else {
+          pendingSeekRef.current = initialTime;
+          pendingAutoPlayRef.current = Boolean(initialAutoPlay);
+        }
+      }
+      setDeepLinkApplied(true);
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [
+    deepLinkApplied,
+    lecture,
+    initialSlide,
+    initialTime,
+    initialAutoPlay,
+    hasAudio,
+    applyDomActiveHighlight,
+    scrollSegmentSmart,
+  ]);
+
   useEffect(() => {
     activeIndexRef.current = activeIndex;
   }, [activeIndex]);
@@ -1598,6 +1878,10 @@ export function LectureViewer({
         timelineUpdaterRef.current?.(target);
       } else {
         timelineUpdaterRef.current?.(audio.currentTime || 0);
+      }
+      if (pendingAutoPlayRef.current) {
+        pendingAutoPlayRef.current = false;
+        audio.play().catch(() => {});
       }
     }
   }, []);
@@ -1841,55 +2125,62 @@ export function LectureViewer({
     }
   }
 
-  async function handleSuggestTitle() {
-    if (!lecture || suggestingTitle) return;
-    setSuggestingTitle(true);
-    try {
-      const authHdr = await getIdTokenHeader();
-      const assetTexts = (lecture.result?.slideAssets || [])
-        .map((a) => [a.title || '', a.text || ''].filter(Boolean).join('\n').trim())
-        .filter(Boolean);
-      const sourceTexts = (lecture.result?.slideSummaries || [])
-        .map((s) => String(s.sourceText || '').trim())
-        .filter(Boolean);
-      const slideTexts = assetTexts.length
-        ? assetTexts
-        : sourceTexts.length
-          ? sourceTexts
-          : (lecture.result?.slideSummaries || []).map((s) =>
-              [s.title, s.takeaway, ...(s.bullets || []).slice(0, 2)].filter(Boolean).join(' ')
-            );
-      const res = await fetch(`/api/lectures/${encodeURIComponent(lecture.id)}/suggest-title`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...authHdr },
-        body: JSON.stringify({
-          overview: lecture.result?.overview || '',
-          slideTexts,
-          currentTitle: lecture.title,
-          language: lecture.language || 'auto',
-        }),
-      });
-      const body = (await res.json().catch(() => ({}))) as { title?: string; error?: string };
-      if (!res.ok || !body.title) {
-        flashToast(body.error || 'تعذر اقتراح عنوان الآن، جرّب تاني');
-        return;
+  // Automatically suggest and apply an AI title once if a finished lecture still has autoTitlePending.
+  useEffect(() => {
+    if (!lecture || lecture.status !== 'done' || !lecture.autoTitlePending) return;
+    if (autoTitleAttemptedRef.current === lecture.id) return;
+    autoTitleAttemptedRef.current = lecture.id;
+    let active = true;
+    (async () => {
+      try {
+        const authHdr = await getIdTokenHeader();
+        const assetTexts = (lecture.result?.slideAssets || [])
+          .map((a) => [a.title || '', a.text || ''].filter(Boolean).join('\n').trim())
+          .filter(Boolean);
+        const sourceTexts = (lecture.result?.slideSummaries || [])
+          .map((s) => String(s.sourceText || '').trim())
+          .filter(Boolean);
+        const slideTexts = assetTexts.length
+          ? assetTexts
+          : sourceTexts.length
+            ? sourceTexts
+            : (lecture.result?.slideSummaries || []).map((s) =>
+                [s.title, s.takeaway, ...(s.bullets || []).slice(0, 2)].filter(Boolean).join(' ')
+              );
+        const res = await fetch(`/api/lectures/${encodeURIComponent(lecture.id)}/suggest-title`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...authHdr },
+          body: JSON.stringify({
+            overview: lecture.result?.overview || '',
+            slideTexts,
+            currentTitle: lecture.title,
+            language: lecture.language || 'auto',
+          }),
+        });
+        if (!active || !res.ok) return;
+        const body = (await res.json().catch(() => ({}))) as { title?: string };
+        const nextTitle = body.title?.trim().slice(0, 120);
+        if (!active || !nextTitle) return;
+        setLecture((cur) =>
+          cur && cur.id === lecture.id
+            ? { ...cur, title: nextTitle, autoTitlePending: false }
+            : cur
+        );
+        setTitleDraft(nextTitle);
+        if (user?.uid) {
+          updateCloudLectureMeta(user.uid, lecture.id, {
+            title: nextTitle,
+            course: lecture.course || 'عام',
+          }).catch(() => {});
+        }
+      } catch {
+        // Silent background naming — keep existing title on transient failure.
       }
-      const nextTitle = body.title.trim().slice(0, 120);
-      setLecture((cur) => (cur ? { ...cur, title: nextTitle, autoTitlePending: false } : cur));
-      setTitleDraft(nextTitle);
-      if (user?.uid) {
-        updateCloudLectureMeta(user.uid, lecture.id, {
-          title: nextTitle,
-          course: lecture.course || 'عام',
-        }).catch(() => {});
-      }
-      flashToast('تم تحديث العنوان بالذكاء الاصطناعي');
-    } catch {
-      flashToast('حصلت مشكلة في الاتصال بالسيرفر');
-    } finally {
-      setSuggestingTitle(false);
-    }
-  }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [lecture, user?.uid]);
 
   function generateLocalShareToken(): string {
     const bytes = new Uint8Array(18);
@@ -1911,35 +2202,73 @@ export function LectureViewer({
 
   async function handleCreateShareLink() {
     if (!lecture || shareBusy) return;
+    const isUpdating = Boolean(lecture.shareId);
     setShareBusy(true);
     setShareError('');
     try {
       let resolvedShareId = lecture.shareId || '';
+      let serverSharedOk = false;
+      let serverErrorMsg = '';
       const authHdr = await getIdTokenHeader();
-      if (!lecture.fromCloud) {
+      if (!isCloudOnly) {
         const res = await fetch(`/api/lectures/${encodeURIComponent(lecture.id)}/share`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', ...authHdr },
+          body: JSON.stringify({ includeNotes: shareIncludeNotes }),
         });
-        const body = (await res.json().catch(() => ({}))) as { shareId?: string; error?: string };
+        const body = (await res.json().catch(() => ({}))) as {
+          shareId?: string;
+          error?: string;
+        };
         if (res.ok && body.shareId) {
           resolvedShareId = body.shareId;
-        } else if (!user?.uid) {
-          setShareError(body.error || 'تعذر إنشاء رابط المشاركة.');
-          return;
+          serverSharedOk = true;
+        } else {
+          serverErrorMsg = body.error || 'تعذر إنشاء رابط المشاركة على السيرفر.';
+          if (!user?.uid) {
+            setShareError(serverErrorMsg);
+            return;
+          }
         }
       }
       if (!resolvedShareId) {
         resolvedShareId = generateLocalShareToken();
       }
+      let cloudSharedOk = false;
+      let cloudErrorMsg = '';
       if (user?.uid && lecture.result) {
-        await saveSharedLectureToCloud(user.uid, resolvedShareId, {
-          ...lecture,
-          shareId: resolvedShareId,
-        }).catch(() => {});
+        try {
+          await saveSharedLectureToCloud(
+            user.uid,
+            resolvedShareId,
+            {
+              ...lecture,
+              shareId: resolvedShareId,
+            },
+            {
+              includeNotes: shareIncludeNotes,
+              slideNotes,
+            }
+          );
+          cloudSharedOk = true;
+        } catch (err) {
+          cloudErrorMsg =
+            err instanceof Error && err.message
+              ? err.message
+              : 'تعذر حفظ نسخة المشاركة على السحابة.';
+        }
+      }
+      if (!serverSharedOk && !cloudSharedOk) {
+        setShareError(cloudErrorMsg || serverErrorMsg || 'تعذر إنشاء رابط المشاركة.');
+        return;
       }
       setLecture((cur) => (cur ? { ...cur, shareId: resolvedShareId } : cur));
-      flashToast('تم إنشاء رابط المشاركة العام');
+      if (cloudErrorMsg) {
+        setShareError(`تم إنشاء الرابط على السيرفر، لكن تعذر تحديث النسخة السحابية: ${cloudErrorMsg}`);
+      } else if (serverErrorMsg) {
+        setShareError(`تم حفظ النصوص على السحابة، لكن تعذر ربط ملفات الصوت والسلايدات: ${serverErrorMsg}`);
+      }
+      flashToast(isUpdating ? 'تم تحديث رابط المشاركة' : 'تم إنشاء رابط المشاركة العام');
     } catch {
       setShareError('حصلت مشكلة أثناء إنشاء رابط المشاركة.');
     } finally {
@@ -2045,7 +2374,31 @@ export function LectureViewer({
             : prev
         );
         if (user?.uid) {
-          saveCloudSummaries(user.uid, lectureId, body.slideSummaries, body.overview).catch(() => {});
+          saveCloudSummaries(user.uid, lectureId, body.slideSummaries, body.overview)
+            .then((resSum) => {
+              if (resSum.failed > 0) {
+                setSummaryError(`تم حفظ الملخص لكن تعذّر حفظ ${resSum.failed} سلايد في السحابة.`);
+                setCloudSyncState('error');
+                setCloudSyncError(`تعذّر حفظ ${resSum.failed} سلايد من الملخص.`);
+              } else {
+                setCloudSyncCounts((prev) =>
+                  prev
+                    ? { ...prev, summariesSaved: resSum.saved, summariesFailed: 0 }
+                    : {
+                        segmentsSaved: lecture?.result?.segments?.length || 0,
+                        summariesSaved: resSum.saved,
+                        summariesFailed: 0,
+                        slideTextsSaved: 0,
+                        verified: true,
+                      }
+                );
+              }
+            })
+            .catch(() => {
+              setSummaryError('الملخص اتعمل على الشاشة، لكن فشل حفظه في السحابة — اضغط «إعادة المحاولة» فوق.');
+              setCloudSyncState('error');
+              setCloudSyncError('فشل حفظ الملخص في السحابة.');
+            });
         }
       }
     } catch {
@@ -2082,7 +2435,15 @@ export function LectureViewer({
             : prev
         );
         if (user?.uid) {
-          saveCloudStudyKit(user.uid, lectureId, body.studyKit).catch(() => {});
+          saveCloudStudyKit(user.uid, lectureId, body.studyKit)
+            .then(() => {
+              setCloudSyncCounts((prev) => (prev ? { ...prev, studyKitSaved: true } : prev));
+            })
+            .catch(() => {
+              setKitError('الأسئلة والبطاقات اتعملت، لكن فشل حفظها في السحابة — اضغط «إعادة المحاولة» فوق.');
+              setCloudSyncState('error');
+              setCloudSyncError('فشل حفظ الاختبار والبطاقات في السحابة.');
+            });
         }
       }
     } catch {
@@ -2135,28 +2496,69 @@ export function LectureViewer({
       if (!res.ok) {
         setRealignError(body.error || 'فشلت إعادة ربط السلايدات.');
       } else if (body.segments) {
-        slideOverridesRef.current = {};
-        importantOverridesRef.current = {};
-        if (user?.uid) {
-          saveCloudSlideOverrides(user.uid, lectureId, {}).catch(() => {});
-          saveCloudImportantOverrides(user.uid, lectureId, {}).catch(() => {});
-        }
-        setLecture((prev) =>
-          prev && prev.result
+        const updatedLecture: LectureDetail | null =
+          lecture && lecture.result
             ? {
-                ...prev,
-                importantCount: body.segments!.filter((s) => s.important).length,
-                hasSummaries: Boolean(body.slideSummaries?.length),
+                ...lecture,
+                importantCount: body.segments.filter((s) => s.important).length,
+                hasSummaries: Boolean(body.slideSummaries?.length || lecture.hasSummaries),
                 result: {
-                  ...prev.result,
-                  segments: body.segments!,
+                  ...lecture.result,
+                  segments: body.segments,
                   ...(body.slideSummaries ? { slideSummaries: body.slideSummaries } : {}),
                   ...(body.quality ? { quality: body.quality } : {}),
                 },
               }
-            : prev
-        );
-        flashToast('تمت إعادة ربط السلايدات بذكاء');
+            : null;
+        if (updatedLecture) {
+          setLecture(updatedLecture);
+        } else {
+          setLecture((prev) =>
+            prev && prev.result
+              ? {
+                  ...prev,
+                  importantCount: body.segments!.filter((s) => s.important).length,
+                  hasSummaries: Boolean(body.slideSummaries?.length),
+                  result: {
+                    ...prev.result,
+                    segments: body.segments!,
+                    ...(body.slideSummaries ? { slideSummaries: body.slideSummaries } : {}),
+                    ...(body.quality ? { quality: body.quality } : {}),
+                  },
+                }
+              : prev
+          );
+        }
+        if (user?.uid && updatedLecture) {
+          setCloudSyncState('syncing');
+          setCloudSyncError('');
+          try {
+            const counts = await saveCloudLecture(user.uid, updatedLecture);
+            setCloudSyncCounts(counts);
+            slideOverridesRef.current = {};
+            importantOverridesRef.current = {};
+            slideOverridesSafeRef.current = true;
+            importantOverridesSafeRef.current = true;
+            await Promise.allSettled([
+              saveCloudSlideOverrides(user.uid, lectureId, {}),
+              saveCloudImportantOverrides(user.uid, lectureId, {}),
+            ]);
+            if (!counts.verified || counts.warnings.length > 0) {
+              setCloudSyncState('error');
+              setCloudSyncError(counts.warnings.join(' · ') || 'تعذّر تأكيد حفظ الربط الجديد.');
+              flashToast('تمت إعادة الربط لكن في أجزاء ما اتحفظتش بالسحابة');
+            } else {
+              setCloudSyncState('synced');
+              flashToast('تمت إعادة ربط السلايدات وحفظها في السحابة');
+            }
+          } catch {
+            setCloudSyncState('error');
+            setCloudSyncError('فشل حفظ الربط الجديد في السحابة — اضغط إعادة المحاولة.');
+            flashToast('تمت إعادة الربط على الشاشة فقط — فشل الحفظ بالسحابة');
+          }
+        } else {
+          flashToast('تمت إعادة ربط السلايدات بذكاء');
+        }
       }
     } catch {
       setRealignError('حصلت مشكلة في الاتصال بالسيرفر.');
@@ -2270,7 +2672,13 @@ export function LectureViewer({
         try {
           const counts = await saveCloudLecture(user.uid, updatedLecture);
           setCloudSyncCounts(counts);
-          setCloudSyncState('synced');
+          if (!counts.verified || counts.warnings.length > 0) {
+            cloudSaveFailed = true;
+            setCloudSyncState('error');
+            setCloudSyncError(counts.warnings.join(' · ') || 'تعذر تأكيد حفظ التصحيح بالسحابة.');
+          } else {
+            setCloudSyncState('synced');
+          }
         } catch {
           cloudSaveFailed = true;
           setCloudSyncState('error');
@@ -2359,22 +2767,41 @@ export function LectureViewer({
       slideOverridesRef.current = nextOverrides;
       flashToast(`تم نقل الجملة إلى ${unitLabel} ${safeSlide}`);
 
-      const ops: Promise<unknown>[] = [];
+      const ops: Array<{ label: string; promise: Promise<unknown> }> = [];
       if (!isCloudOnly) {
-        ops.push(
-          getIdTokenHeader().then((authHdr) =>
-            fetch(`/api/lectures/${encodeURIComponent(lectureId)}/segments`, {
+        ops.push({
+          label: 'server',
+          promise: getIdTokenHeader().then(async (authHdr) => {
+            const r = await fetch(`/api/lectures/${encodeURIComponent(lectureId)}/segments`, {
               method: 'PATCH',
               headers: { 'Content-Type': 'application/json', ...authHdr },
               body: JSON.stringify({ updates: [{ index: segIndex, slide: safeSlide }] }),
-            })
-          )
-        );
+            });
+            if (!r.ok) throw new Error('segment patch failed');
+          }),
+        });
       }
       if (user?.uid) {
-        ops.push(saveCloudSlideOverrides(user.uid, lectureId, nextOverrides));
+        if (!slideOverridesSafeRef.current) {
+          try {
+            const existingOv = await loadCloudSlideOverrides(user.uid, lectureId);
+            slideOverridesRef.current = { ...existingOv, [String(segIndex)]: safeSlide };
+            slideOverridesSafeRef.current = true;
+          } catch {
+            flashToast('تم النقل على الشاشة فقط — تعذّر المزامنة مع السحابة');
+            return;
+          }
+        }
+        ops.push({
+          label: 'cloud',
+          promise: saveCloudSlideOverrides(user.uid, lectureId, slideOverridesRef.current),
+        });
       }
-      await Promise.allSettled(ops);
+      const results = await Promise.allSettled(ops.map((o) => o.promise));
+      const cloudIdx = ops.findIndex((o) => o.label === 'cloud');
+      if (cloudIdx >= 0 && results[cloudIdx].status === 'rejected') {
+        flashToast('فشل حفظ نقل الجملة في السحابة — جرّب تاني');
+      }
     },
     [slideCount, isCloudOnly, lectureId, user?.uid, flashToast, unitLabel]
   );
@@ -2385,6 +2812,12 @@ export function LectureViewer({
       if (!currentSeg) return;
       const nextImp = !currentSeg.important;
       const nextWhy = nextImp ? 'حدّدتها بنفسك' : undefined;
+
+      const currentSegs = lecture?.result?.segments || [];
+      const nextImportantCount = currentSegs.reduce((acc, s, i) => {
+        const isImp = i === segIndex ? nextImp : Boolean(s.important);
+        return acc + (isImp ? 1 : 0);
+      }, 0);
 
       setLecture((prev) => {
         if (!prev || !prev.result) return prev;
@@ -2410,24 +2843,50 @@ export function LectureViewer({
       importantOverridesRef.current = nextImportantOverrides;
       flashToast(nextImp ? 'تم تحديد الجملة كمهمة' : 'تم إزالة التحديد');
 
-      const ops: Promise<unknown>[] = [];
+      const ops: Array<{ label: string; promise: Promise<unknown> }> = [];
       if (!isCloudOnly) {
-        ops.push(
-          getIdTokenHeader().then((authHdr) =>
-            fetch(`/api/lectures/${encodeURIComponent(lectureId)}/segments`, {
+        ops.push({
+          label: 'server',
+          promise: getIdTokenHeader().then(async (authHdr) => {
+            const r = await fetch(`/api/lectures/${encodeURIComponent(lectureId)}/segments`, {
               method: 'PATCH',
               headers: { 'Content-Type': 'application/json', ...authHdr },
               body: JSON.stringify({
                 updates: [{ index: segIndex, important: nextImp, ...(nextWhy ? { why: nextWhy } : {}) }],
               }),
-            })
-          )
-        );
+            });
+            if (!r.ok) throw new Error('important patch failed');
+          }),
+        });
       }
       if (user?.uid) {
-        ops.push(saveCloudImportantOverrides(user.uid, lectureId, nextImportantOverrides));
+        if (!importantOverridesSafeRef.current) {
+          try {
+            const existingImp = await loadCloudImportantOverrides(user.uid, lectureId);
+            importantOverridesRef.current = {
+              ...existingImp,
+              [String(segIndex)]: nextImp ? 1 : 2,
+            };
+            importantOverridesSafeRef.current = true;
+          } catch {
+            flashToast('تم التحديد على الشاشة فقط — تعذّر المزامنة مع السحابة');
+            return;
+          }
+        }
+        ops.push({
+          label: 'cloud',
+          promise: saveCloudImportantOverrides(user.uid, lectureId, importantOverridesRef.current),
+        });
+        ops.push({
+          label: 'cloud-count',
+          promise: updateCloudLectureImportantCount(user.uid, lectureId, nextImportantCount),
+        });
       }
-      await Promise.allSettled(ops);
+      const results = await Promise.allSettled(ops.map((o) => o.promise));
+      const cloudIdx = ops.findIndex((o) => o.label === 'cloud');
+      if (cloudIdx >= 0 && results[cloudIdx].status === 'rejected') {
+        flashToast('فشل حفظ التحديد في السحابة — جرّب تاني');
+      }
     },
     [lecture?.result?.segments, isCloudOnly, lectureId, user?.uid, flashToast]
   );
@@ -2448,16 +2907,16 @@ export function LectureViewer({
             setAttachLabel(label);
           },
         });
-        await saveLocalAudio(lectureId, file, file.name);
+        const savedLocally = await saveLocalAudio(lectureId, file, file.name);
         setLocalAudioUrl(URL.createObjectURL(file));
         setAudioError(false);
         setAudioReloadKey((k) => k + 1);
         await fetchLecture();
-        if (user?.uid && hasDriveAccessToken(user.uid)) {
-          driveAutoUploadAttemptedRef.current = lectureId;
-          handleSaveToDrive({ silent: true, blobOverride: file }).catch(() => {});
-        }
-        flashToast('تم إرفاق ملف الصوت بنجاح');
+        flashToast(
+          savedLocally
+            ? 'تم إرفاق الصوت وحفظه محلياً على جهازك'
+            : 'تم إرفاق الصوت، لكن المتصفح ما حفظوش محلياً (المساحة أو الخصوصية)'
+        );
       } catch (err) {
         setAttachError(err instanceof Error ? err.message : 'فشل إرفاق ملف الصوت.');
       } finally {
@@ -2466,58 +2925,7 @@ export function LectureViewer({
         setAttachLabel('');
       }
     },
-    [attachingAudio, lectureId, fetchLecture, flashToast, user?.uid, handleSaveToDrive]
-  );
-
-  const handleReuploadVideoFile = useCallback(
-    async (file: File | null) => {
-      if (!file || reuploadingVideo || !lecture) return;
-      setReuploadingVideo(true);
-      setReuploadError('');
-      setReuploadProgress(0);
-      setReuploadLabel('بجهّز رفع الفيديو للمحاضرة…');
-      try {
-        await reprocessVideoChunked({
-          lectureId,
-          videoFile: file,
-          title: lecture.title,
-          course: lecture.course,
-          language: lecture.language,
-          onProgress: (pct, label) => {
-            setReuploadProgress(pct);
-            setReuploadLabel(label);
-          },
-        });
-        // Reset per-lecture refs so the new slides/transcript sync fresh to Firestore & Drive.
-        cloudSyncedRef.current = null;
-        cloudMetaLoadedRef.current = null;
-        driveAutoUploadAttemptedRef.current = null;
-        setLocalAudioUrl(null);
-        setAudioError(false);
-        setLayoutMode('stage');
-        setLecture((prev) =>
-          prev
-            ? {
-                ...prev,
-                status: 'processing',
-                stage: 'بجهّز الفيديو لاستخراج السلايدات من جديد',
-                progress: 4,
-                hasSlides: false,
-                slidesSourceType: 'video',
-                result: undefined,
-              }
-            : prev
-        );
-        await fetchLecture();
-      } catch (err) {
-        setReuploadError(err instanceof Error ? err.message : 'فشل رفع الفيديو لإعادة المعالجة.');
-      } finally {
-        setReuploadingVideo(false);
-        setReuploadProgress(null);
-        setReuploadLabel('');
-      }
-    },
-    [reuploadingVideo, lecture, lectureId, fetchLecture]
+    [attachingAudio, lectureId, fetchLecture, flashToast]
   );
 
   const handleExportPdfBooklet = useCallback(() => {
@@ -2544,12 +2952,12 @@ export function LectureViewer({
     return (
       <div className="space-y-4">
         {!standaloneHeader && (
-          <div className="flex items-center justify-between gap-2 border-b border-slate-100 pb-2.5 dark:border-slate-800">
+          <div className="flex items-center justify-between gap-2 border-b border-slate-200/80 pb-2.5 dark:border-[#26324d]">
             <h2
               dir="auto"
-              className="text-sm font-bold text-slate-900 sm:text-base dark:text-slate-50"
+              className="text-base font-bold text-slate-900 sm:text-[18px] dark:text-[#eef2ff]"
             >
-              <span className="font-num ml-1.5 text-indigo-600 dark:text-indigo-400">
+              <span className="font-num ml-1.5 text-[#4f46e5] dark:text-[#818cf8]">
                 {String(group.slideNumber).padStart(2, '0')}.
               </span>
               {sum.title || `ملخص ${unitLabel} ${group.slideNumber}`}
@@ -2559,37 +2967,37 @@ export function LectureViewer({
                 type="button"
                 dir="ltr"
                 onClick={() => seekTo(group.firstTime!)}
-                className="font-num shrink-0 cursor-pointer text-xs font-medium text-indigo-600 hover:underline dark:text-indigo-400"
+                className="font-num shrink-0 cursor-pointer rounded-[10px] border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs font-medium text-indigo-700 transition hover:bg-slate-100 dark:border-[#33415f] dark:bg-[#172038] dark:text-[#c7d2fe] dark:hover:bg-[#1f2b49]"
               >
-                {formatTime(group.firstTime)}
+                ▶ {formatTime(group.firstTime)}
               </button>
             )}
           </div>
         )}
 
-        {/* Takeaway callout — calm surface contrast, no thick accent stripe */}
+        {/* Takeaway callout — calm surface contrast matching مهم المادة */}
         {sum.takeaway && (
           <div
             dir="auto"
-            className="flex items-start gap-2.5 rounded-xl border border-indigo-200/70 bg-indigo-50/70 px-3 py-2 text-[0.88rem] font-semibold leading-relaxed text-indigo-950 dark:border-indigo-800/50 dark:bg-indigo-950/35 dark:text-indigo-100"
+            className="flex items-start gap-2.5 rounded-[14px] border border-indigo-200/80 bg-indigo-50/70 px-3.5 py-2.5 text-[0.9rem] font-semibold leading-relaxed text-indigo-950 dark:border-[#33415f] dark:bg-[#172038] dark:text-[#eef2ff]"
           >
-            <Lightbulb className="mt-0.5 h-4 w-4 shrink-0 text-indigo-600 dark:text-indigo-300" />
+            <Lightbulb className="mt-0.5 h-4 w-4 shrink-0 text-[#4f46e5] dark:text-[#818cf8]" />
             <span>{sum.takeaway}</span>
           </div>
         )}
 
         {/* Clean scannable bullet points */}
-        <ul className="space-y-1.5 text-[0.9rem] leading-[1.65] text-slate-800 dark:text-slate-200">
+        <ul className="space-y-2 text-[0.93rem] leading-[1.75] text-slate-700 dark:text-[#c7d2fe]">
           {sum.bullets.map((bullet, bi) => {
             const isExam = /مهم للامتحان|امتحان|ركز/.test(bullet);
             return (
               <li
                 key={bi}
-                dir="rtl"
+                dir="auto"
                 className={
                   isExam
-                    ? 'rounded-xl border border-amber-200/90 bg-amber-50/80 px-3 py-2 text-right font-semibold text-amber-950 dark:border-amber-700/50 dark:bg-amber-950/30 dark:text-amber-100'
-                    : 'relative pr-4 text-right before:absolute before:top-2.5 before:right-0 before:h-1.5 before:w-1.5 before:rounded-full before:bg-slate-400 dark:before:bg-slate-500'
+                    ? 'rounded-[12px] border border-amber-300 bg-amber-50/90 px-3.5 py-2.5 text-start font-semibold text-amber-950 dark:border-[#6b5417] dark:bg-[#241d0c] dark:text-[#fde68a]'
+                    : 'relative ps-4 text-start before:absolute before:top-3 before:start-0 before:h-1.5 before:w-1.5 before:rounded-full before:bg-slate-400 dark:before:bg-[#8b97b3]'
                 }
               >
                 {bullet}
@@ -2667,19 +3075,20 @@ export function LectureViewer({
 
   return (
     <>
+    <div className="min-h-screen bg-slate-50 text-slate-900 dark:bg-[#0b1120] dark:text-[#eef2ff] print:bg-white print:text-black">
     <div
       className={`mx-auto px-4 py-4 sm:px-6 sm:py-6 print:hidden ${
-        hasSlides ? 'max-w-6xl' : 'max-w-3xl'
-      } ${hasAudioFile ? 'pb-28 sm:pb-32' : 'pb-16'}`}
+        hasSlides ? 'max-w-[1160px]' : 'max-w-[880px]'
+      } ${hasAudioFile ? 'pb-32 sm:pb-36' : 'pb-16'}`}
     >
-      {/* Clean compact header */}
-      <header className="mb-4 flex items-center justify-between gap-3 border-b border-slate-200/80 pb-3.5 dark:border-slate-800/80">
+      {/* Clean compact header matching مهم المادة */}
+      <header className="mb-3 flex items-center justify-between gap-3 border-b border-slate-200/80 pb-3 dark:border-[#26324d]">
         <div className="flex min-w-0 flex-1 items-center gap-2.5">
           <button
             type="button"
             onClick={onBack}
             aria-label="العودة لكل المحاضرات"
-            className="inline-flex h-11 w-11 shrink-0 cursor-pointer items-center justify-center rounded-xl border border-slate-200 bg-white text-slate-700 transition hover:bg-slate-100 dark:border-slate-700/80 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800 print:hidden"
+            className="inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center rounded-[10px] border border-slate-300 bg-white text-slate-700 transition hover:bg-slate-100 dark:border-[#33415f] dark:bg-[#172038] dark:text-[#c7d2fe] dark:hover:bg-[#1f2b49] print:hidden"
           >
             <ArrowRight className="h-[18px] w-[18px]" />
           </button>
@@ -2704,7 +3113,7 @@ export function LectureViewer({
                     setEditingTitle(false);
                     try {
                       const authHdr = await getIdTokenHeader();
-                      const [res] = await Promise.all([
+                      const [res, cloudRes] = await Promise.allSettled([
                         fetch(`/api/lectures/${encodeURIComponent(lecture.id)}`, {
                           method: 'PATCH',
                           headers: { 'Content-Type': 'application/json', ...authHdr },
@@ -2714,11 +3123,14 @@ export function LectureViewer({
                           ? updateCloudLectureMeta(user.uid, lecture.id, {
                               title: clean,
                               course: lecture.course || 'عام',
-                            }).catch(() => {})
+                            })
                           : Promise.resolve(),
                       ]);
-                      if (!res.ok && !lecture.fromCloud) {
+                      const serverOk = res.status === 'fulfilled' && res.value.ok;
+                      if (!serverOk && !lecture.fromCloud) {
                         setLecture((cur) => (cur ? { ...cur, title: prevTitle } : cur));
+                      } else if (user?.uid && cloudRes.status === 'rejected') {
+                        flashToast('تعذّر حفظ الاسم الجديد في السحابة');
                       }
                     } catch {
                       if (!lecture.fromCloud) {
@@ -2744,7 +3156,7 @@ export function LectureViewer({
                   setEditingTitle(false);
                   try {
                     const authHdr = await getIdTokenHeader();
-                    const [res] = await Promise.all([
+                    const [res, cloudRes] = await Promise.allSettled([
                       fetch(`/api/lectures/${encodeURIComponent(lecture.id)}`, {
                         method: 'PATCH',
                         headers: { 'Content-Type': 'application/json', ...authHdr },
@@ -2754,11 +3166,14 @@ export function LectureViewer({
                         ? updateCloudLectureMeta(user.uid, lecture.id, {
                             title: clean,
                             course: lecture.course || 'عام',
-                          }).catch(() => {})
+                          })
                         : Promise.resolve(),
                     ]);
-                    if (!res.ok && !lecture.fromCloud) {
+                    const serverOk = res.status === 'fulfilled' && res.value.ok;
+                    if (!serverOk && !lecture.fromCloud) {
                       setLecture((cur) => (cur ? { ...cur, title: prevTitle } : cur));
+                    } else if (user?.uid && cloudRes.status === 'rejected') {
+                      flashToast('تعذّر حفظ الاسم الجديد في السحابة');
                     }
                   } catch {
                     if (!lecture.fromCloud) {
@@ -2785,42 +3200,23 @@ export function LectureViewer({
             <div className="flex min-w-0 items-center gap-1.5">
               <h1
                 dir="auto"
-                className="truncate text-lg font-bold text-slate-900 sm:text-xl dark:text-slate-50"
+                className="truncate text-[20px] font-bold leading-tight text-slate-900 sm:text-[24px] dark:text-[#eef2ff]"
               >
                 {lecture?.title || 'جاري التحميل…'}
               </h1>
               {lecture && (
-                <>
-                  <button
-                    type="button"
-                    aria-label="تعديل اسم المحاضرة"
-                    title="تعديل اسم المحاضرة"
-                    onClick={() => {
-                      setTitleDraft(lecture.title);
-                      setEditingTitle(true);
-                    }}
-                    className="inline-flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-lg text-slate-400 transition hover:bg-indigo-50 hover:text-indigo-600 dark:hover:bg-indigo-950/50 dark:hover:text-indigo-400 print:hidden"
-                  >
-                    <Pencil className="h-3.5 w-3.5" />
-                  </button>
-                  {lecture.status === 'done' && (
-                    <button
-                      type="button"
-                      disabled={suggestingTitle}
-                      aria-label="اقتراح عنوان بالذكاء الاصطناعي"
-                      title="اقتراح عنوان بالذكاء الاصطناعي"
-                      onClick={handleSuggestTitle}
-                      className="inline-flex h-8 shrink-0 cursor-pointer items-center gap-1 rounded-lg border border-indigo-200/80 bg-indigo-50/70 px-2 text-[11px] font-bold text-indigo-700 transition hover:bg-indigo-100 disabled:opacity-50 dark:border-indigo-800/70 dark:bg-indigo-950/40 dark:text-indigo-300 dark:hover:bg-indigo-900/50 print:hidden"
-                    >
-                      {suggestingTitle ? (
-                        <Loader2 className="h-3 w-3 animate-spin" />
-                      ) : (
-                        <Sparkles className="h-3 w-3" />
-                      )}
-                      <span className="hidden sm:inline">اقتراح عنوان</span>
-                    </button>
-                  )}
-                </>
+                <button
+                  type="button"
+                  aria-label="تعديل اسم المحاضرة"
+                  title="تعديل اسم المحاضرة"
+                  onClick={() => {
+                    setTitleDraft(lecture.title);
+                    setEditingTitle(true);
+                  }}
+                  className="inline-flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-lg text-slate-400 transition hover:bg-indigo-50 hover:text-indigo-600 dark:hover:bg-indigo-950/50 dark:hover:text-indigo-400 print:hidden"
+                >
+                  <Pencil className="h-3.5 w-3.5" />
+                </button>
               )}
             </div>
           )}
@@ -2877,10 +3273,17 @@ export function LectureViewer({
               <span aria-hidden="true">·</span>
               {isCloudOnly ? (
                 hasTranscriptSegments ? (
-                  <span className="inline-flex items-center gap-1 font-semibold text-emerald-700 dark:text-emerald-400">
+                  <span className="inline-flex flex-wrap items-center gap-1 font-semibold text-emerald-700 dark:text-emerald-400">
                     <Check className="h-3 w-3 shrink-0" />
                     <span>
-                      محمّل من السحابة (<span className="font-num">{lecture.result?.segments.length}</span> فقرة)
+                      محمّل من السحابة (<span className="font-num">{lecture.result?.segments.length}</span> فقرة
+                      {(lecture.result?.slideSummaries?.length || 0) > 0 && (
+                        <>
+                          {' '}· <span className="font-num">{lecture.result?.slideSummaries?.filter((s) => s.bullets?.length || s.title || s.takeaway).length}</span> ملخص
+                        </>
+                      )}
+                      {lecture.result?.studyKit && ' · أسئلة وبطاقات'}
+                      )
                     </span>
                   </span>
                 ) : (
@@ -2892,41 +3295,55 @@ export function LectureViewer({
               ) : cloudSyncState === 'syncing' ? (
                 <span className="inline-flex items-center gap-1 font-semibold text-indigo-600 dark:text-indigo-400">
                   <Loader2 className="h-3 w-3 shrink-0 animate-spin" />
-                  <span>جاري حفظ التفريغ في السحابة…</span>
+                  <span>جاري حفظ المحاضرة وتأكيدها بالسحابة…</span>
                 </span>
               ) : cloudSyncState === 'synced' ? (
-                <span className="inline-flex items-center gap-1 font-semibold text-emerald-700 dark:text-emerald-400">
+                <span className="inline-flex flex-wrap items-center gap-1 font-semibold text-emerald-700 dark:text-emerald-400">
                   <Check className="h-3 w-3 shrink-0" />
                   <span>
-                    {cloudSyncCounts && cloudSyncCounts.segmentsSaved > 0 ? (
+                    {cloudSyncCounts ? (
                       <>
-                        التفريغ محفوظ في السحابة (<span className="font-num">{cloudSyncCounts.segmentsSaved}</span> فقرة)
+                        محفوظ ومؤكد بالسحابة (
+                        <span className="font-num">{cloudSyncCounts.segmentsSaved}</span> فقرة ·{' '}
+                        <span className="font-num">{cloudSyncCounts.summariesSaved}</span> ملخص
+                        {cloudSyncCounts.studyKitSaved ? ' · أسئلة وبطاقات' : ''}
+                        {(cloudSyncCounts.notesSaved || 0) > 0 ? ` · ${cloudSyncCounts.notesSaved} ملاحظة` : ''}
+                        )
                       </>
                     ) : (
-                      'محفوظ في السحابة'
+                      'محفوظ ومؤكد في السحابة'
                     )}
                   </span>
                 </span>
               ) : cloudSyncState === 'error' ? (
-                <span className="inline-flex items-center gap-1.5 font-semibold text-rose-600 dark:text-rose-400">
+                <span className="inline-flex flex-wrap items-center gap-1.5 font-semibold text-rose-600 dark:text-rose-400">
                   <AlertTriangle className="h-3 w-3 shrink-0" />
-                  <span title={cloudSyncError}>فشل حفظ التفريغ بالسحابة</span>
+                  <span title={cloudSyncError}>{cloudSyncError || 'بعض أجزاء المحاضرة لم تُحفظ بالسحابة'}</span>
                   <button
                     type="button"
                     onClick={() => {
                       if (!user?.uid || !lecture?.result) return;
-                      cloudSyncedRef.current = `${lecture.id}:done`;
+                      cloudSyncedRef.current = `${lecture.id}:retry:${Date.now()}`;
                       setCloudSyncState('syncing');
                       setCloudSyncError('');
                       saveCloudLecture(user.uid, lecture)
                         .then((counts) => {
-                          setCloudSyncState('synced');
                           setCloudSyncCounts(counts);
+                          if (!counts.verified || counts.warnings.length > 0) {
+                            setCloudSyncState('error');
+                            setCloudSyncError(
+                              counts.warnings.join(' · ') || 'تعذّر تأكيد حفظ كل أجزاء المحاضرة.'
+                            );
+                          } else {
+                            setCloudSyncState('synced');
+                          }
                           setLecture((prev) =>
                             prev && prev.id === lecture.id
                               ? {
                                   ...prev,
                                   hasTranscript: counts.segmentsSaved > 0 || prev.hasTranscript,
+                                  hasSummaries: counts.summariesSaved > 0 || prev.hasSummaries,
+                                  hasStudyKit: counts.studyKitSaved || prev.hasStudyKit,
                                 }
                               : prev
                           );
@@ -2937,7 +3354,7 @@ export function LectureViewer({
                           setCloudSyncError(
                             err instanceof Error
                               ? err.message
-                              : 'تعذّر حفظ التفريغ في السحابة.'
+                              : 'تعذّر حفظ المحاضرة في السحابة.'
                           );
                         });
                     }}
@@ -2948,56 +3365,6 @@ export function LectureViewer({
                 </span>
               ) : null}
             </>
-          )}
-          {lecture.status === 'done' && (
-            <div className="mr-auto flex items-center gap-2 print:hidden">
-              <input
-                ref={reuploadVideoInputRef}
-                type="file"
-                accept="video/*,.mp4,.m4v,.mov,.mkv,.webm,.avi,.3gp"
-                className="sr-only"
-                onChange={(e) => {
-                  const f = e.target.files?.[0] || null;
-                  e.target.value = '';
-                  handleReuploadVideoFile(f);
-                }}
-              />
-              <button
-                type="button"
-                disabled={reuploadingVideo}
-                onClick={() => reuploadVideoInputRef.current?.click()}
-                className="inline-flex min-h-[34px] cursor-pointer items-center gap-1.5 rounded-lg border border-indigo-200 bg-indigo-50/70 px-2.5 py-1 text-[11px] font-bold text-indigo-700 transition hover:bg-indigo-100 disabled:opacity-50 dark:border-indigo-800/70 dark:bg-indigo-950/40 dark:text-indigo-300 dark:hover:bg-indigo-900/50"
-              >
-                {reuploadingVideo ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                ) : (
-                  <Film className="h-3.5 w-3.5" />
-                )}
-                {reuploadingVideo ? reuploadLabel || 'جاري رفع الفيديو…' : 'رفع الفيديو واستخراج السلايدات'}
-              </button>
-            </div>
-          )}
-        </div>
-      )}
-
-      {(reuploadProgress !== null || reuploadError) && (
-        <div className="mb-4 rounded-xl border border-indigo-200 bg-indigo-50/70 px-4 py-3 text-xs dark:border-indigo-800/60 dark:bg-indigo-950/30 print:hidden">
-          {reuploadProgress !== null && (
-            <div className="space-y-1.5 text-indigo-900 dark:text-indigo-200">
-              <div className="flex items-center justify-between font-bold">
-                <span>{reuploadLabel || 'جاري رفع الفيديو…'}</span>
-                <span className="font-num">{reuploadProgress}%</span>
-              </div>
-              <div className="h-1.5 overflow-hidden rounded-full bg-indigo-200/80 dark:bg-indigo-900/60">
-                <div
-                  className="h-full bg-indigo-600 transition-all duration-200"
-                  style={{ width: `${reuploadProgress}%` }}
-                />
-              </div>
-            </div>
-          )}
-          {reuploadError && (
-            <p className="font-semibold text-rose-600 dark:text-rose-400">{reuploadError}</p>
           )}
         </div>
       )}
@@ -3147,34 +3514,67 @@ export function LectureViewer({
             </div>
           )}
 
-          {hasSlides && !isPptSlides && isCloudOnly && !pdfDoc && (
-            <div className="mb-4 rounded-xl border border-amber-200 bg-amber-50/80 px-4 py-3 text-xs leading-relaxed text-amber-900 dark:border-amber-800/60 dark:bg-amber-950/30 dark:text-amber-200">
-              <input
-                ref={attachSlidesInputRef}
-                type="file"
-                accept="application/pdf,.pdf"
-                className="sr-only"
-                onChange={(e) => {
-                  const f = e.target.files?.[0] || null;
-                  e.target.value = '';
-                  handleAttachSlidesFile(f);
+          {hasSlides && !isPptSlides && !isCloudOnly && pdfLoadError && !pdfDoc && (
+            <div className="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-200 bg-amber-50/80 px-4 py-3 text-xs text-amber-900 dark:border-amber-800/60 dark:bg-amber-950/30 dark:text-amber-200">
+              <span>تعذّر تحميل ملف صور السلايدات (PDF) مؤقتاً.</span>
+              <button
+                type="button"
+                onClick={() => {
+                  setPdfLoadError(false);
+                  setPdfRetryKey((k) => k + 1);
+                  fetchLecture();
                 }}
-              />
+                className="cursor-pointer rounded-lg bg-amber-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-amber-700"
+              >
+                إعادة محاولة التحميل
+              </button>
+            </div>
+          )}
+
+          {/* Hidden PDF file input shared by banner & Tools drawer */}
+          {hasSlides && (
+            <input
+              ref={attachSlidesInputRef}
+              type="file"
+              accept="application/pdf,.pdf"
+              className="sr-only"
+              onChange={(e) => {
+                const f = e.target.files?.[0] || null;
+                e.target.value = '';
+                handleAttachSlidesFile(f);
+              }}
+            />
+          )}
+
+          {hasSlides && isCloudOnly && !pdfDoc && (
+            <div className="mb-4 rounded-xl border border-amber-200 bg-amber-50/80 px-4 py-3 text-xs leading-relaxed text-amber-900 dark:border-amber-800/60 dark:bg-amber-950/30 dark:text-amber-200">
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div className="flex min-w-0 items-start gap-2">
                   <FileText className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
                   <span>
                     {lecture.driveSlidesFileId ? (
-                      <>
-                        ملف السلايدات (PDF) محفوظ في <strong>Google Drive الخاص بك</strong> — اضغط لتحميله وعرض كل السلايدات هنا.
-                      </>
+                      driveIsPptxBackup ? (
+                        <>
+                          ملف PowerPoint الأصلي محفوظ في <strong>Google Drive الخاص بك</strong> — اضغط لتحميله أو أرفق نسخة PDF لعرض صور السلايدات هنا.
+                        </>
+                      ) : slidesDriveStatus === 'saved' ? (
+                        <>
+                          صور السلايدات متأكدة ومحفوظة كـ PDF في <strong>Google Drive الخاص بك</strong> — اضغط لتحميلها وعرض كل السلايدات هنا من أي جهاز.
+                        </>
+                      ) : (
+                        <>
+                          معرّف ملف السلايدات مسجّل في Firestore — اربط Drive للتحقق من وجوده وتحميله هنا.
+                        </>
+                      )
                     ) : (
                       <>
-                        صور السلايدات (PDF) مش موجودة على السيرفر بعد إعادة تشغيله —{' '}
+                        {isPptSlides
+                          ? 'صور سلايدات PowerPoint مش موجودة على السيرفر بعد إعادة تشغيله — '
+                          : 'صور السلايدات (PDF) مش موجودة على السيرفر بعد إعادة تشغيله — '}
                         {hasTranscriptSegments
                           ? 'لكن التفريغ والملخص محفوظين.'
                           : 'لكن الملخص والأسئلة محفوظين.'}{' '}
-                        أرفق ملف السلايدات (PDF) مرة واحدة وهيتحفظ في متصفحك و Google Drive تلقائياً.
+                        ارفع ملف السلايدات (PDF) مرة واحدة وهيتحفظ محلياً على جهازك تلقائياً.
                       </>
                     )}
                   </span>
@@ -3194,6 +3594,8 @@ export function LectureViewer({
                       )}
                       {driveSlidesSyncState === 'downloading'
                         ? 'جاري تحميل السلايدات…'
+                        : driveIsPptxBackup
+                        ? 'تحميل ملف PowerPoint الأصلي من Drive'
                         : 'تحميل السلايدات من Drive'}
                     </button>
                   )}
@@ -3284,12 +3686,15 @@ export function LectureViewer({
             </div>
           )}
 
-          {/* Refined Sticky Study Toolbar — opaque on mobile so nothing bleeds beneath */}
-          <div className="sticky top-0 z-30 -mx-4 mb-3 border-b border-slate-200/90 bg-white/95 px-3 py-2 shadow-sm backdrop-blur-md sm:mx-0 sm:top-2 sm:rounded-2xl sm:border sm:px-3 sm:py-2.5 dark:border-slate-800 dark:bg-slate-900/95 print:hidden">
-            {/* Row 1: View switcher + flexible search + crisp action buttons */}
-            <div className="flex flex-wrap items-center gap-2 md:flex-nowrap">
+          {/* Sticky Study Toolbar: strictly 4 items with ZERO horizontal scroll on mobile; full single row on md+ */}
+          <div
+            ref={exportMenuRef}
+            className="sticky top-0 z-30 -mx-4 mb-3 border-b border-slate-200/90 bg-slate-50/95 px-2.5 py-2 backdrop-blur-md sm:mx-0 sm:top-2 sm:rounded-[14px] sm:border sm:border-slate-200 sm:bg-white/95 sm:px-3 dark:border-[#26324d] dark:bg-[#0b1120]/95 dark:sm:bg-[#121a2e]/95 print:hidden"
+          >
+            <div className="flex flex-nowrap items-center justify-between gap-1.5 md:justify-start md:overflow-x-auto md:no-scrollbar">
+              {/* 1. View switcher (ALL viewports) */}
               {hasAudio ? (
-                <div className="inline-flex shrink-0 rounded-xl bg-slate-100 p-0.5 text-xs font-bold dark:bg-slate-800/90">
+                <div className="inline-flex shrink-0 rounded-[10px] border border-slate-200 bg-slate-100 p-0.5 text-[11px] font-bold sm:text-xs dark:border-[#33415f] dark:bg-[#172038]">
                   {(
                     [
                       { id: 'both', label: 'الكل' },
@@ -3301,10 +3706,10 @@ export function LectureViewer({
                       key={m.id}
                       type="button"
                       onClick={() => setViewMode(m.id)}
-                      className={`min-h-[34px] cursor-pointer whitespace-nowrap rounded-lg px-3 py-1 transition ${
+                      className={`min-h-[36px] shrink-0 cursor-pointer whitespace-nowrap rounded-[8px] px-2 py-1 transition sm:px-2.5 ${
                         viewMode === m.id
-                          ? 'bg-white text-indigo-700 shadow-xs dark:bg-slate-700 dark:text-slate-50'
-                          : 'text-slate-600 hover:text-slate-900 dark:text-slate-300 dark:hover:text-white'
+                          ? 'bg-[#4f46e5] text-white'
+                          : 'text-slate-600 hover:text-slate-900 dark:text-[#c7d2fe] dark:hover:text-[#eef2ff]'
                       }`}
                     >
                       {m.label}
@@ -3312,17 +3717,229 @@ export function LectureViewer({
                   ))}
                 </div>
               ) : (
-                <span className="shrink-0 text-xs font-bold text-slate-600 dark:text-slate-300">
-                  ملخص منظم
+                <span className="shrink-0 whitespace-nowrap rounded-[10px] border border-slate-200 bg-slate-100 px-2.5 py-2 text-[11px] font-bold text-slate-700 sm:text-xs dark:border-[#33415f] dark:bg-[#172038] dark:text-[#c7d2fe]">
+                  ملخص
                 </span>
               )}
 
-              {/* Desktop inline search with match navigation */}
-              <div className="relative hidden min-w-0 flex-1 items-center gap-1.5 md:flex">
+              {/* Desktop-only: Single merged Mark Important / Highlight button (shown inside Tools on mobile) */}
+              {segments.length > 0 && (
+                <button
+                  type="button"
+                  aria-pressed={markImportantMode}
+                  onClick={() => {
+                    if (!markImportantMode && viewMode === 'summary') {
+                      setViewMode('both');
+                    }
+                    setMarkImportantMode((v) => !v);
+                  }}
+                  className={`hidden min-h-[38px] shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-[10px] border px-2.5 text-xs font-bold transition md:inline-flex ${
+                    markImportantMode
+                      ? 'border-amber-500 bg-amber-500 text-white hover:bg-amber-600 dark:border-[#fbbf24] dark:bg-[#d97706]'
+                      : 'border-slate-300 bg-white text-indigo-700 hover:border-amber-400 hover:bg-amber-50/70 hover:text-amber-900 dark:border-[#33415f] dark:bg-[#172038] dark:text-[#c7d2fe] dark:hover:border-[#6b5417] dark:hover:bg-[#241d0c] dark:hover:text-[#fbbf24]'
+                  }`}
+                >
+                  <Highlighter className="h-3.5 w-3.5 shrink-0" />
+                  {markImportantMode ? 'إنهاء التحديد' : 'تحديد المهم'}
+                </button>
+              )}
+
+              {/* 2. Important Points chip (ALL viewports — always visible on mobile) */}
+              <button
+                type="button"
+                aria-expanded={activeTopPanel === 'points'}
+                onClick={() =>
+                  setActiveTopPanel((cur) => (cur === 'points' ? null : 'points'))
+                }
+                className={`inline-flex min-h-[38px] shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-[10px] border px-2 text-[11px] font-bold transition sm:gap-1.5 sm:px-2.5 sm:text-xs ${
+                  activeTopPanel === 'points'
+                    ? 'border-amber-500 bg-amber-500 text-white dark:border-[#fbbf24] dark:bg-[#d97706]'
+                    : importantItems.length > 0
+                    ? 'border-amber-300 bg-amber-50/90 text-amber-900 hover:bg-amber-100/80 dark:border-[#6b5417] dark:bg-[#241d0c] dark:text-[#fbbf24] dark:hover:bg-[#2f250f]'
+                    : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-100 dark:border-[#33415f] dark:bg-[#172038] dark:text-[#c7d2fe] dark:hover:bg-[#1f2b49]'
+                } ${importantItems.length === 0 ? 'md:hidden' : ''}`}
+              >
+                <Star
+                  className={`hidden h-3.5 w-3.5 shrink-0 min-[390px]:inline ${
+                    activeTopPanel === 'points'
+                      ? 'fill-white text-white'
+                      : importantItems.length > 0
+                      ? 'fill-amber-400 text-amber-500'
+                      : 'text-slate-400'
+                  }`}
+                />
+                <span>المهم</span>
+                {importantItems.length > 0 && (
+                  <span className="font-num opacity-85">({importantItems.length})</span>
+                )}
+              </button>
+
+              {/* Desktop-only: Overview & TOC chip */}
+              {(overview || slideSummaries.length > 0) && (
+                <button
+                  type="button"
+                  aria-expanded={activeTopPanel === 'overview'}
+                  onClick={() =>
+                    setActiveTopPanel((cur) => (cur === 'overview' ? null : 'overview'))
+                  }
+                  className={`hidden min-h-[38px] shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-[10px] border px-2.5 text-xs font-bold transition md:inline-flex ${
+                    activeTopPanel === 'overview'
+                      ? 'border-[#4f46e5] bg-[#4f46e5] text-white'
+                      : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-100 dark:border-[#33415f] dark:bg-[#172038] dark:text-[#c7d2fe] dark:hover:bg-[#1f2b49]'
+                  }`}
+                >
+                  <BookOpenText className="h-3.5 w-3.5 shrink-0" />
+                  نظرة عامة
+                </button>
+              )}
+
+              {/* 3. Study Kit / Review chip (ALL viewports) */}
+              <button
+                type="button"
+                aria-expanded={activeTopPanel === 'studykit'}
+                onClick={() =>
+                  setActiveTopPanel((cur) => (cur === 'studykit' ? null : 'studykit'))
+                }
+                className={`inline-flex min-h-[38px] shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-[10px] border px-2 text-[11px] font-bold transition sm:gap-1.5 sm:px-2.5 sm:text-xs ${
+                  activeTopPanel === 'studykit'
+                    ? 'border-[#4f46e5] bg-[#4f46e5] text-white'
+                    : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-100 dark:border-[#33415f] dark:bg-[#172038] dark:text-[#c7d2fe] dark:hover:bg-[#1f2b49]'
+                }`}
+              >
+                <Sparkles className="hidden h-3.5 w-3.5 shrink-0 min-[390px]:inline" />
+                <span>المراجعة</span>
+                {studyKit &&
+                  (studyKit.quiz.length > 0 || studyKit.flashcards.length > 0) && (
+                    <span className="font-num hidden opacity-80 sm:inline">
+                      ({studyKit.quiz.length + studyKit.flashcards.length})
+                    </span>
+                  )}
+              </button>
+
+              {/* Desktop-only: Quality Audit chip */}
+              {lecture.result.quality && (
+                <button
+                  type="button"
+                  aria-expanded={activeTopPanel === 'quality'}
+                  onClick={() =>
+                    setActiveTopPanel((cur) => (cur === 'quality' ? null : 'quality'))
+                  }
+                  className={`hidden min-h-[38px] shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-[10px] border px-2.5 text-xs font-bold transition md:inline-flex ${
+                    activeTopPanel === 'quality'
+                      ? 'border-[#4f46e5] bg-[#4f46e5] text-white'
+                      : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-100 dark:border-[#33415f] dark:bg-[#172038] dark:text-[#c7d2fe] dark:hover:bg-[#1f2b49]'
+                  }`}
+                >
+                  <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
+                  الجودة{' '}
+                  <span dir="ltr" className="font-num">
+                    {lecture.result.quality.score}
+                  </span>
+                </button>
+              )}
+
+              {/* Desktop-only: Generate Summaries CTA (when missing) */}
+              {slideSummaries.length === 0 && (
+                <button
+                  type="button"
+                  disabled={generatingSummaries}
+                  onClick={handleGenerateSummaries}
+                  className="hidden min-h-[38px] shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-[10px] bg-[#4f46e5] px-3 text-xs font-bold text-white hover:bg-indigo-700 disabled:opacity-50 md:inline-flex"
+                >
+                  {generatingSummaries ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <ListChecks className="h-3.5 w-3.5" />
+                  )}
+                  {generatingSummaries ? 'جاري التلخيص…' : 'ولّد ملخص'}
+                </button>
+              )}
+
+              {/* Desktop-only: Search toggle */}
+              <button
+                type="button"
+                aria-expanded={searchBarOpen}
+                onClick={() => {
+                  setSearchBarOpen((v) => !v);
+                  setExportMenuOpen(false);
+                  setMobileToolsOpen(false);
+                }}
+                className={`hidden min-h-[38px] shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-[10px] border px-2.5 text-xs font-bold transition md:inline-flex ${
+                  searchBarOpen || normalizedQuery
+                    ? 'border-[#4f46e5] bg-indigo-50 text-indigo-700 dark:border-[#818cf8] dark:bg-[#172038] dark:text-[#c7d2fe]'
+                    : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-100 dark:border-[#33415f] dark:bg-[#172038] dark:text-[#c7d2fe] dark:hover:bg-[#1f2b49]'
+                }`}
+              >
+                <Search className="h-3.5 w-3.5 shrink-0" />
+                بحث
+              </button>
+
+              {/* 4. Unified Tools toggle (ALL viewports) */}
+              <button
+                type="button"
+                aria-expanded={mobileToolsOpen}
+                onClick={() => {
+                  setMobileToolsOpen((o) => !o);
+                  setExportMenuOpen(false);
+                  setSearchBarOpen(false);
+                }}
+                className={`inline-flex min-h-[38px] shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-[10px] border px-2 text-[11px] font-bold transition sm:gap-1.5 sm:px-2.5 sm:text-xs md:mr-auto ${
+                  mobileToolsOpen ||
+                  editAlignment ||
+                  realigning ||
+                  fixingTerms ||
+                  markImportantMode ||
+                  driveSlidesSyncState !== 'idle'
+                    ? 'border-indigo-400 bg-indigo-50 text-indigo-800 dark:border-[#4f46e5] dark:bg-[#172038] dark:text-[#c7d2fe]'
+                    : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-100 dark:border-[#33415f] dark:bg-[#172038] dark:text-[#c7d2fe] dark:hover:bg-[#1f2b49]'
+                }`}
+              >
+                {realigning || fixingTerms || driveSlidesSyncState !== 'idle' ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <SlidersHorizontal className="h-3.5 w-3.5 shrink-0" />
+                )}
+                أدوات
+              </button>
+
+              {/* Desktop-only: Export toggle */}
+              <button
+                type="button"
+                aria-expanded={exportMenuOpen}
+                onClick={() => {
+                  setExportMenuOpen((v) => !v);
+                  setMobileToolsOpen(false);
+                  setSearchBarOpen(false);
+                }}
+                className={`hidden min-h-[38px] shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-[10px] border px-2.5 text-xs font-bold transition md:inline-flex ${
+                  exportMenuOpen
+                    ? 'border-indigo-400 bg-indigo-50 text-indigo-700 dark:border-[#4f46e5] dark:bg-[#172038] dark:text-[#c7d2fe]'
+                    : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-100 dark:border-[#33415f] dark:bg-[#172038] dark:text-[#c7d2fe] dark:hover:bg-[#1f2b49]'
+                }`}
+              >
+                <Download className="h-3.5 w-3.5 shrink-0" />
+                تصدير
+              </button>
+
+              {/* Desktop-only: Share primary button */}
+              <button
+                type="button"
+                onClick={handleShareSummary}
+                className="hidden min-h-[38px] shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-[10px] bg-[#4f46e5] px-3 text-xs font-bold text-white transition hover:bg-indigo-700 md:inline-flex"
+              >
+                <Share2 className="h-3.5 w-3.5 shrink-0" />
+                مشاركة
+              </button>
+            </div>
+
+            {/* Inline expandable Search panel (unclipped on all screens) */}
+            {searchBarOpen && (
+              <div className="mt-2 flex items-center gap-1.5 border-t border-slate-200/80 pt-2 dark:border-[#26324d]">
                 <div className="relative min-w-0 flex-1">
-                  <Search className="pointer-events-none absolute top-1/2 right-2.5 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+                  <Search className="pointer-events-none absolute top-1/2 right-3 h-4 w-4 -translate-y-1/2 text-slate-400" />
                   <input
                     type="text"
+                    autoFocus
                     dir="auto"
                     value={searchQuery}
                     onChange={(e) => setSearchQuery(e.target.value)}
@@ -3330,26 +3947,27 @@ export function LectureViewer({
                       if (e.key === 'Enter' && searchMatches.length > 0) {
                         e.preventDefault();
                         jumpToSearchMatch(searchCursor + (e.shiftKey ? -1 : 1));
-                      } else if (e.key === 'Escape' && searchQuery) {
-                        setSearchQuery('');
+                      } else if (e.key === 'Escape') {
+                        if (searchQuery) setSearchQuery('');
+                        else setSearchBarOpen(false);
                       }
                     }}
-                    placeholder="دوّر في كلام المحاضرة أو السلايدات…"
-                    className="h-9 w-full rounded-xl border border-slate-200 bg-slate-50 pr-8 pl-7 text-xs text-slate-900 placeholder:text-right placeholder:text-slate-400 focus:border-indigo-500 focus:bg-white focus:outline-none dark:border-slate-700/80 dark:bg-slate-800/70 dark:text-slate-100 dark:focus:border-indigo-500 dark:focus:bg-slate-800"
+                    placeholder="ابحث في كلام المحاضرة أو السلايدات..."
+                    className="min-h-[40px] w-full rounded-[10px] border border-slate-300 bg-white pr-9 pl-8 text-sm text-slate-900 placeholder:text-right placeholder:text-slate-400 focus:border-[#4f46e5] focus:outline-none dark:border-[#33415f] dark:bg-[#172038] dark:text-[#eef2ff] dark:placeholder:text-[#8b97b3]"
                   />
                   {searchQuery && (
                     <button
                       type="button"
                       onClick={() => setSearchQuery('')}
                       aria-label="مسح البحث"
-                      className="absolute top-1/2 left-1.5 -translate-y-1/2 cursor-pointer rounded p-0.5 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+                      className="absolute top-1/2 left-2.5 -translate-y-1/2 cursor-pointer text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
                     >
-                      <X className="h-3.5 w-3.5" />
+                      <X className="h-4 w-4" />
                     </button>
                   )}
                 </div>
                 {normalizedQuery && (
-                  <div className="flex shrink-0 items-center gap-0.5 rounded-xl bg-slate-100 px-1.5 py-1 text-[11px] font-bold text-slate-700 dark:bg-slate-800 dark:text-slate-200">
+                  <div className="flex shrink-0 items-center gap-0.5 rounded-[10px] border border-slate-200 bg-slate-100 px-2 py-1.5 text-xs font-bold text-slate-700 dark:border-[#33415f] dark:bg-[#172038] dark:text-[#c7d2fe]">
                     <span className="font-num px-1">
                       {searchMatches.length ? `${Math.min(searchCursor + 1, searchMatches.length)}/${searchMatches.length}` : '0'}
                     </span>
@@ -3358,239 +3976,344 @@ export function LectureViewer({
                       disabled={!searchMatches.length}
                       onClick={() => jumpToSearchMatch(searchCursor - 1)}
                       aria-label="النتيجة السابقة"
-                      className="cursor-pointer rounded p-0.5 hover:bg-white disabled:opacity-35 dark:hover:bg-slate-700"
+                      className="cursor-pointer rounded p-0.5 disabled:opacity-35"
                     >
-                      <ChevronUp className="h-3.5 w-3.5" />
+                      <ChevronUp className="h-4 w-4" />
                     </button>
                     <button
                       type="button"
                       disabled={!searchMatches.length}
                       onClick={() => jumpToSearchMatch(searchCursor + 1)}
                       aria-label="النتيجة التالية"
-                      className="cursor-pointer rounded p-0.5 hover:bg-white disabled:opacity-35 dark:hover:bg-slate-700"
+                      className="cursor-pointer rounded p-0.5 disabled:opacity-35"
                     >
-                      <ChevronDown className="h-3.5 w-3.5" />
+                      <ChevronDown className="h-4 w-4" />
                     </button>
                   </div>
                 )}
               </div>
+            )}
 
-              {/* Action buttons: Share + Tools on mobile; Copy Transcript + Export menu + Share on desktop */}
-              <div className="mr-auto flex shrink-0 items-center gap-1.5">
+            {/* Expandable Export drawer (unclipped on all screens) */}
+            {exportMenuOpen && (
+              <div
+                className="mt-2 flex flex-wrap items-center gap-2 border-t border-slate-200/80 pt-2 dark:border-[#26324d]"
+              >
+                <button
+                  type="button"
+                  onClick={() => {
+                    handleCopyFormatted();
+                    setExportMenuOpen(false);
+                  }}
+                  className="inline-flex min-h-[38px] cursor-pointer items-center gap-1.5 rounded-[10px] border border-slate-300 bg-white px-3 text-xs font-bold text-slate-700 hover:bg-slate-100 dark:border-[#33415f] dark:bg-[#172038] dark:text-[#c7d2fe] dark:hover:bg-[#1f2b49]"
+                >
+                  {copied ? (
+                    <Check className="h-3.5 w-3.5 text-emerald-500" />
+                  ) : (
+                    <Copy className="h-3.5 w-3.5" />
+                  )}
+                  {copied ? 'تم نسخ الملخص' : 'نسخ الملخص'}
+                </button>
                 {segments.length > 0 && (
                   <button
                     type="button"
-                    onClick={handleCopyTranscriptBySlide}
-                    title={`نسخ التفريغ الصوتي مقسّماً حسب كل ${unitLabel}`}
-                    className={`hidden h-9 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-xl border px-3 text-xs font-bold transition md:inline-flex ${
-                      copiedTranscript
-                        ? 'border-emerald-300 bg-emerald-50 text-emerald-700 dark:border-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300'
-                        : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100 dark:border-slate-700/80 dark:bg-slate-800/80 dark:text-slate-200 dark:hover:bg-slate-800'
-                    }`}
+                    onClick={() => {
+                      handleCopyTranscriptBySlide();
+                      setExportMenuOpen(false);
+                    }}
+                    className="inline-flex min-h-[38px] cursor-pointer items-center gap-1.5 rounded-[10px] border border-slate-300 bg-white px-3 text-xs font-bold text-slate-700 hover:bg-slate-100 dark:border-[#33415f] dark:bg-[#172038] dark:text-[#c7d2fe] dark:hover:bg-[#1f2b49]"
                   >
                     {copiedTranscript ? (
-                      <Check className="h-3.5 w-3.5" />
+                      <Check className="h-3.5 w-3.5 text-emerald-500" />
                     ) : (
                       <FileText className="h-3.5 w-3.5" />
                     )}
-                    {copiedTranscript ? 'تم نسخ التفريغ' : 'نسخ التفريغ'}
+                    {copiedTranscript ? 'تم نسخ التفريغ' : `نسخ التفريغ بالـ${unitPlural}`}
                   </button>
                 )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    downloadLectureMarkdown(lecture);
+                    setExportMenuOpen(false);
+                  }}
+                  className="inline-flex min-h-[38px] cursor-pointer items-center gap-1.5 rounded-[10px] border border-slate-300 bg-white px-3 text-xs font-bold text-slate-700 hover:bg-slate-100 dark:border-[#33415f] dark:bg-[#172038] dark:text-[#c7d2fe] dark:hover:bg-[#1f2b49]"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  تحميل Markdown
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setExportMenuOpen(false);
+                    handleExportPdfBooklet();
+                  }}
+                  className="inline-flex min-h-[38px] cursor-pointer items-center gap-1.5 rounded-[10px] bg-[#4f46e5] px-3 text-xs font-bold text-white hover:bg-indigo-700"
+                >
+                  <Printer className="h-3.5 w-3.5" />
+                  ملزمة PDF
+                </button>
+              </div>
+            )}
 
-                {/* Grouped Export / Copy dropdown menu */}
-                <div ref={exportMenuRef} className="relative hidden md:block">
+            {/* Unified collapsible Tools drawer (contains ALL hidden mobile actions + filters, layout, font size, alignment, terms & Drive slide sync) */}
+            {mobileToolsOpen && (
+              <div className="mt-2 space-y-2.5 border-t border-slate-200/80 pt-2.5 dark:border-[#26324d]">
+                {/* Mobile-only controls moved off the main row so mobile stays strictly 4 items */}
+                <div className="flex flex-wrap items-center gap-1.5 border-b border-slate-100 pb-2.5 text-xs md:hidden dark:border-[#26324d]">
+                  {segments.length > 0 && (
+                    <button
+                      type="button"
+                      aria-pressed={markImportantMode}
+                      onClick={() => {
+                        if (!markImportantMode && viewMode === 'summary') {
+                          setViewMode('both');
+                        }
+                        setMarkImportantMode((v) => !v);
+                        setMobileToolsOpen(false);
+                      }}
+                      className={`inline-flex min-h-[38px] cursor-pointer items-center gap-1.5 rounded-[10px] border px-3 font-bold transition ${
+                        markImportantMode
+                          ? 'border-amber-500 bg-amber-500 text-white'
+                          : 'border-slate-300 bg-white text-indigo-700 dark:border-[#33415f] dark:bg-[#172038] dark:text-[#c7d2fe]'
+                      }`}
+                    >
+                      <Highlighter className="h-3.5 w-3.5" />
+                      {markImportantMode ? 'إنهاء التحديد' : 'تحديد المهم'}
+                    </button>
+                  )}
+
+                  {(overview || slideSummaries.length > 0) && (
+                    <button
+                      type="button"
+                      aria-expanded={activeTopPanel === 'overview'}
+                      onClick={() => {
+                        setActiveTopPanel((cur) => (cur === 'overview' ? null : 'overview'));
+                        setMobileToolsOpen(false);
+                      }}
+                      className={`inline-flex min-h-[38px] cursor-pointer items-center gap-1.5 rounded-[10px] border px-3 font-bold ${
+                        activeTopPanel === 'overview'
+                          ? 'border-[#4f46e5] bg-[#4f46e5] text-white'
+                          : 'border-slate-300 bg-white text-slate-700 dark:border-[#33415f] dark:bg-[#172038] dark:text-[#c7d2fe]'
+                      }`}
+                    >
+                      <BookOpenText className="h-3.5 w-3.5" />
+                      نظرة عامة والفهرس
+                    </button>
+                  )}
+
+                  {lecture.result.quality && (
+                    <button
+                      type="button"
+                      aria-expanded={activeTopPanel === 'quality'}
+                      onClick={() => {
+                        setActiveTopPanel((cur) => (cur === 'quality' ? null : 'quality'));
+                        setMobileToolsOpen(false);
+                      }}
+                      className={`inline-flex min-h-[38px] cursor-pointer items-center gap-1.5 rounded-[10px] border px-3 font-bold ${
+                        activeTopPanel === 'quality'
+                          ? 'border-[#4f46e5] bg-[#4f46e5] text-white'
+                          : 'border-slate-300 bg-white text-slate-700 dark:border-[#33415f] dark:bg-[#172038] dark:text-[#c7d2fe]'
+                      }`}
+                    >
+                      <ShieldCheck className="h-3.5 w-3.5" />
+                      الجودة <span dir="ltr" className="font-num">{lecture.result.quality.score}</span>
+                    </button>
+                  )}
+
+                  {slideSummaries.length === 0 && (
+                    <button
+                      type="button"
+                      disabled={generatingSummaries}
+                      onClick={() => {
+                        setMobileToolsOpen(false);
+                        handleGenerateSummaries();
+                      }}
+                      className="inline-flex min-h-[38px] cursor-pointer items-center gap-1.5 rounded-[10px] bg-[#4f46e5] px-3 font-bold text-white disabled:opacity-50"
+                    >
+                      {generatingSummaries ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <ListChecks className="h-3.5 w-3.5" />
+                      )}
+                      {generatingSummaries ? 'جاري التلخيص…' : 'ولّد ملخص'}
+                    </button>
+                  )}
+
                   <button
                     type="button"
                     onClick={() => {
-                      setExportMenuOpen((v) => !v);
-                      setEditMenuOpen(false);
+                      setMobileToolsOpen(false);
+                      setSearchBarOpen(true);
                     }}
-                    aria-expanded={exportMenuOpen}
-                    className={`inline-flex h-9 cursor-pointer items-center gap-1 whitespace-nowrap rounded-xl border px-3 text-xs font-bold transition ${
-                      exportMenuOpen
-                        ? 'border-indigo-400 bg-indigo-50 text-indigo-700 dark:border-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-200'
-                        : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100 dark:border-slate-700/80 dark:bg-slate-800/80 dark:text-slate-200 dark:hover:bg-slate-800'
+                    className={`inline-flex min-h-[38px] cursor-pointer items-center gap-1.5 rounded-[10px] border px-3 font-bold ${
+                      normalizedQuery
+                        ? 'border-[#4f46e5] bg-indigo-50 text-indigo-700 dark:border-[#818cf8] dark:bg-[#172038] dark:text-[#c7d2fe]'
+                        : 'border-slate-300 bg-white text-slate-700 dark:border-[#33415f] dark:bg-[#172038] dark:text-[#c7d2fe]'
                     }`}
                   >
-                    <Download className="h-3.5 w-3.5" />
-                    تصدير
-                    <ChevronDown className={`h-3.5 w-3.5 transition-transform ${exportMenuOpen ? 'rotate-180' : ''}`} />
+                    <Search className="h-3.5 w-3.5" />
+                    بحث
                   </button>
 
-                  {exportMenuOpen && (
-                    <div className="absolute left-0 top-full z-30 mt-1.5 w-48 overflow-hidden rounded-xl border border-slate-200 bg-white p-1 shadow-xl dark:border-slate-700 dark:bg-slate-900">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          handleCopyFormatted();
-                          setExportMenuOpen(false);
-                        }}
-                        className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 text-right text-xs font-semibold text-slate-700 transition hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800"
-                      >
-                        {copied ? (
-                          <Check className="h-3.5 w-3.5 shrink-0 text-emerald-600" />
-                        ) : (
-                          <Copy className="h-3.5 w-3.5 shrink-0 text-slate-400" />
-                        )}
-                        {copied ? 'تم نسخ الملخص' : 'نسخ الملخص'}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          downloadLectureMarkdown(lecture);
-                          setExportMenuOpen(false);
-                        }}
-                        className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 text-right text-xs font-semibold text-slate-700 transition hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800"
-                      >
-                        <Download className="h-3.5 w-3.5 shrink-0 text-slate-400" />
-                        تحميل Markdown
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setExportMenuOpen(false);
-                          handleExportPdfBooklet();
-                        }}
-                        className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 text-right text-xs font-semibold text-slate-700 transition hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800"
-                      >
-                        <Printer className="h-3.5 w-3.5 shrink-0 text-slate-400" />
-                        ملزمة PDF
-                      </button>
-                    </div>
-                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMobileToolsOpen(false);
+                      handleShareSummary();
+                    }}
+                    className="inline-flex min-h-[38px] cursor-pointer items-center gap-1.5 rounded-[10px] bg-[#4f46e5] px-3 font-bold text-white"
+                  >
+                    <Share2 className="h-3.5 w-3.5" />
+                    مشاركة
+                  </button>
                 </div>
 
-                <button
-                  type="button"
-                  onClick={handleShareSummary}
-                  className="inline-flex h-9 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-xl bg-indigo-600 px-3.5 text-xs font-bold text-white shadow-xs transition hover:bg-indigo-700"
-                >
-                  <Share2 className="h-3.5 w-3.5" />
-                  مشاركة
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => setMobileToolsOpen((o) => !o)}
-                  aria-label="أدوات القراءة والتصفية"
-                  className={`inline-flex h-9 cursor-pointer items-center gap-1 whitespace-nowrap rounded-xl px-2.5 text-xs font-bold transition md:hidden ${
-                    mobileToolsOpen
-                      ? 'bg-indigo-100 text-indigo-800 dark:bg-indigo-950/70 dark:text-indigo-200'
-                      : 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-200'
-                  }`}
-                >
-                  <SlidersHorizontal className="h-3.5 w-3.5" />
-                  أدوات
-                </button>
-              </div>
-            </div>
-
-            {/* Row 2 (Desktop): Clean filter toggles + Layout switch + Font stepper + Edit menu */}
-            {((hasAudio && effectiveViewMode !== 'summary') || hasSlides) && (
-              <div className="mt-2 hidden flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-2 text-xs md:flex dark:border-slate-800/80">
-                {/* Filter toggles */}
-                <div className="flex flex-wrap items-center gap-1.5">
-                  {hasAudio && effectiveViewMode !== 'summary' && (
-                    <>
-                      <button
-                        type="button"
-                        onClick={() => setOnlyImp((v) => !v)}
-                        aria-pressed={onlyImp}
-                        className={`inline-flex h-7 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg border px-2.5 text-[11px] font-bold transition ${
-                          onlyImp
-                            ? 'border-amber-400/70 bg-amber-50 text-amber-800 dark:border-amber-600/60 dark:bg-amber-950/50 dark:text-amber-200'
-                            : 'border-transparent bg-slate-100/80 text-slate-600 hover:bg-slate-200/70 hover:text-slate-900 dark:bg-slate-800/70 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-white'
-                        }`}
-                      >
-                        <Star className={`h-3 w-3 ${onlyImp ? 'fill-amber-500 text-amber-500' : 'text-slate-400'}`} />
-                        المهم بس
-                      </button>
-
-                      <button
-                        type="button"
-                        onClick={() => setOnlyExtra((v) => !v)}
-                        aria-pressed={onlyExtra}
-                        className={`inline-flex h-7 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg border px-2.5 text-[11px] font-bold transition ${
-                          onlyExtra
-                            ? 'border-indigo-400/70 bg-indigo-50 text-indigo-800 dark:border-indigo-600/60 dark:bg-indigo-950/50 dark:text-indigo-200'
-                            : 'border-transparent bg-slate-100/80 text-slate-600 hover:bg-slate-200/70 hover:text-slate-900 dark:bg-slate-800/70 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-white'
-                        }`}
-                      >
-                        <Lightbulb className={`h-3 w-3 ${onlyExtra ? 'text-indigo-500 dark:text-indigo-400' : 'text-slate-400'}`} />
-                        الشرح الزيادة
-                      </button>
-
-                      <button
-                        type="button"
-                        onClick={() => setHideSide((v) => !v)}
-                        aria-pressed={hideSide}
-                        className={`inline-flex h-7 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg border px-2.5 text-[11px] font-bold transition ${
-                          hideSide
-                            ? 'border-slate-400/70 bg-slate-200 text-slate-900 dark:border-slate-500/60 dark:bg-slate-700 dark:text-white'
-                            : 'border-transparent bg-slate-100/80 text-slate-600 hover:bg-slate-200/70 hover:text-slate-900 dark:bg-slate-800/70 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-white'
-                        }`}
-                      >
-                        اخفي الجانبي
-                      </button>
-
-                      <button
-                        type="button"
-                        onClick={() => setFollow((v) => !v)}
-                        aria-pressed={follow}
-                        className={`inline-flex h-7 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg border px-2.5 text-[11px] font-bold transition ${
-                          follow
-                            ? 'border-indigo-400/60 bg-indigo-50/90 text-indigo-700 dark:border-indigo-600/50 dark:bg-indigo-950/50 dark:text-indigo-200'
-                            : 'border-transparent bg-slate-100/80 text-slate-600 hover:bg-slate-200/70 hover:text-slate-900 dark:bg-slate-800/70 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-white'
-                        }`}
-                      >
-                        <span
-                          className={`h-1.5 w-1.5 rounded-full transition ${
-                            follow ? 'bg-indigo-500 dark:bg-indigo-400' : 'bg-slate-400'
-                          }`}
-                        />
-                        تابع الصوت
-                      </button>
-                    </>
+                {/* Mobile-only Export buttons right inside Tools */}
+                <div className="flex flex-wrap items-center gap-1.5 border-b border-slate-100 pb-2.5 text-xs md:hidden dark:border-[#26324d]">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      handleCopyFormatted();
+                      setMobileToolsOpen(false);
+                    }}
+                    className="inline-flex min-h-[38px] cursor-pointer items-center gap-1.5 rounded-[10px] border border-slate-300 bg-white px-3 font-bold text-slate-700 dark:border-[#33415f] dark:bg-[#172038] dark:text-[#c7d2fe]"
+                  >
+                    {copied ? <Check className="h-3.5 w-3.5 text-emerald-500" /> : <Copy className="h-3.5 w-3.5" />}
+                    {copied ? 'تم نسخ الملخص' : 'نسخ الملخص'}
+                  </button>
+                  {segments.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        handleCopyTranscriptBySlide();
+                        setMobileToolsOpen(false);
+                      }}
+                      className="inline-flex min-h-[38px] cursor-pointer items-center gap-1.5 rounded-[10px] border border-slate-300 bg-white px-3 font-bold text-slate-700 dark:border-[#33415f] dark:bg-[#172038] dark:text-[#c7d2fe]"
+                    >
+                      {copiedTranscript ? (
+                        <Check className="h-3.5 w-3.5 text-emerald-500" />
+                      ) : (
+                        <FileText className="h-3.5 w-3.5" />
+                      )}
+                      {copiedTranscript ? 'تم نسخ التفريغ' : `نسخ التفريغ بالـ${unitPlural}`}
+                    </button>
                   )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      downloadLectureMarkdown(lecture);
+                      setMobileToolsOpen(false);
+                    }}
+                    className="inline-flex min-h-[38px] cursor-pointer items-center gap-1.5 rounded-[10px] border border-slate-300 bg-white px-3 font-bold text-slate-700 dark:border-[#33415f] dark:bg-[#172038] dark:text-[#c7d2fe]"
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    تحميل Markdown
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMobileToolsOpen(false);
+                      handleExportPdfBooklet();
+                    }}
+                    className="inline-flex min-h-[38px] cursor-pointer items-center gap-1.5 rounded-[10px] border border-indigo-300 bg-indigo-50 px-3 font-bold text-indigo-700 dark:border-[#33415f] dark:bg-[#172038] dark:text-[#c7d2fe]"
+                  >
+                    <Printer className="h-3.5 w-3.5" />
+                    ملزمة PDF
+                  </button>
                 </div>
 
-                {/* Layout + Font stepper + Edit tools menu */}
-                <div className="flex shrink-0 items-center gap-1.5">
+                {hasAudio && effectiveViewMode !== 'summary' && (
+                  <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                    <button
+                      type="button"
+                      onClick={() => setOnlyImp((v) => !v)}
+                      aria-pressed={onlyImp}
+                      className={`inline-flex min-h-[38px] cursor-pointer items-center gap-1.5 rounded-[10px] border px-3 font-bold transition ${
+                        onlyImp
+                          ? 'border-amber-400 bg-amber-50 text-amber-800 dark:border-[#6b5417] dark:bg-[#241d0c] dark:text-[#fbbf24]'
+                          : 'border-slate-300 bg-white text-slate-700 dark:border-[#33415f] dark:bg-[#172038] dark:text-[#c7d2fe]'
+                      }`}
+                    >
+                      <Star className={`h-3.5 w-3.5 ${onlyImp ? 'fill-amber-500 text-amber-500' : 'text-slate-400'}`} />
+                      المهم بس
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setOnlyExtra((v) => !v)}
+                      aria-pressed={onlyExtra}
+                      className={`inline-flex min-h-[38px] cursor-pointer items-center gap-1.5 rounded-[10px] border px-3 font-bold transition ${
+                        onlyExtra
+                          ? 'border-[#4f46e5] bg-indigo-50 text-indigo-800 dark:border-[#818cf8] dark:bg-[#172038] dark:text-[#c7d2fe]'
+                          : 'border-slate-300 bg-white text-slate-700 dark:border-[#33415f] dark:bg-[#172038] dark:text-[#c7d2fe]'
+                      }`}
+                    >
+                      <Lightbulb className={`h-3.5 w-3.5 ${onlyExtra ? 'text-indigo-500 dark:text-[#818cf8]' : 'text-slate-400'}`} />
+                      الشرح الزيادة
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setHideSide((v) => !v)}
+                      aria-pressed={hideSide}
+                      className={`inline-flex min-h-[38px] cursor-pointer items-center gap-1.5 rounded-[10px] border px-3 font-bold transition ${
+                        hideSide
+                          ? 'border-slate-500 bg-slate-200 text-slate-900 dark:border-slate-500 dark:bg-slate-700 dark:text-white'
+                          : 'border-slate-300 bg-white text-slate-700 dark:border-[#33415f] dark:bg-[#172038] dark:text-[#c7d2fe]'
+                      }`}
+                    >
+                      اخفي الجانبي
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setFollow((v) => !v)}
+                      aria-pressed={follow}
+                      className={`inline-flex min-h-[38px] cursor-pointer items-center gap-1.5 rounded-[10px] border px-3 font-bold transition ${
+                        follow
+                          ? 'border-[#4f46e5] bg-[#4f46e5] text-white'
+                          : 'border-slate-300 bg-white text-slate-700 dark:border-[#33415f] dark:bg-[#172038] dark:text-[#c7d2fe]'
+                      }`}
+                    >
+                      تابع الصوت
+                    </button>
+                  </div>
+                )}
+
+                <div className="flex flex-wrap items-center gap-2">
                   {hasSlides && (
-                    <div className="inline-flex h-7 items-center rounded-lg bg-slate-100 p-0.5 text-[11px] font-bold dark:bg-slate-800/90">
+                    <div className="inline-flex rounded-[10px] border border-slate-200 bg-slate-100 p-0.5 text-xs font-bold dark:border-[#33415f] dark:bg-[#172038]">
                       <button
                         type="button"
                         onClick={() => setLayoutMode('stage')}
-                        className={`inline-flex h-6 cursor-pointer items-center gap-1 whitespace-nowrap rounded-md px-2 transition ${
+                        className={`inline-flex min-h-[36px] cursor-pointer items-center gap-1.5 rounded-[8px] px-2.5 ${
                           layoutMode === 'stage'
-                            ? 'bg-white text-indigo-700 shadow-xs dark:bg-slate-700 dark:text-slate-50'
-                            : 'text-slate-600 hover:text-slate-900 dark:text-slate-300 dark:hover:text-white'
+                            ? 'bg-[#4f46e5] text-white'
+                            : 'text-slate-600 dark:text-[#c7d2fe]'
                         }`}
                       >
-                        <PanelLeft className="h-3 w-3" />
+                        <PanelLeft className="h-3.5 w-3.5" />
                         سلايد ثابت
                       </button>
                       <button
                         type="button"
                         onClick={() => setLayoutMode('cards')}
-                        className={`inline-flex h-6 cursor-pointer items-center gap-1 whitespace-nowrap rounded-md px-2 transition ${
+                        className={`inline-flex min-h-[36px] cursor-pointer items-center gap-1.5 rounded-[8px] px-2.5 ${
                           layoutMode === 'cards'
-                            ? 'bg-white text-indigo-700 shadow-xs dark:bg-slate-700 dark:text-slate-50'
-                            : 'text-slate-600 hover:text-slate-900 dark:text-slate-300 dark:hover:text-white'
+                            ? 'bg-[#4f46e5] text-white'
+                            : 'text-slate-600 dark:text-[#c7d2fe]'
                         }`}
                       >
-                        <LayoutGrid className="h-3 w-3" />
+                        <LayoutGrid className="h-3.5 w-3.5" />
                         كل البطاقات
                       </button>
                     </div>
                   )}
 
-                  <div className="inline-flex h-7 items-center divide-x divide-x-reverse divide-slate-200 overflow-hidden rounded-lg border border-slate-200/80 bg-slate-50 dark:divide-slate-700 dark:border-slate-700/80 dark:bg-slate-800/80">
+                  <div className="inline-flex h-9 items-center divide-x divide-x-reverse divide-slate-200 overflow-hidden rounded-[10px] border border-slate-300 bg-white dark:divide-[#33415f] dark:border-[#33415f] dark:bg-[#172038]">
                     <button
                       type="button"
                       onClick={() => setFontSize((s) => Math.max(0.88, Number((s - 0.1).toFixed(2))))}
                       aria-label="تصغير الخط"
-                      className="h-full cursor-pointer px-2 text-[11px] font-bold text-slate-700 transition hover:bg-slate-200/70 dark:text-slate-200 dark:hover:bg-slate-700"
+                      className="h-full cursor-pointer px-3 text-xs font-bold text-slate-700 hover:bg-slate-100 dark:text-[#c7d2fe] dark:hover:bg-[#1f2b49]"
                     >
                       أ-
                     </button>
@@ -3598,123 +4321,145 @@ export function LectureViewer({
                       type="button"
                       onClick={() => setFontSize((s) => Math.min(1.65, Number((s + 0.1).toFixed(2))))}
                       aria-label="تكبير الخط"
-                      className="h-full cursor-pointer px-2 text-[11px] font-bold text-slate-700 transition hover:bg-slate-200/70 dark:text-slate-200 dark:hover:bg-slate-700"
+                      className="h-full cursor-pointer px-3 text-xs font-bold text-slate-700 hover:bg-slate-100 dark:text-[#c7d2fe] dark:hover:bg-[#1f2b49]"
                     >
                       أ+
                     </button>
                   </div>
 
-                  {((hasAudio && segments.length > 0) || (hasSlides && !isCloudOnly) || slideSummaries.length > 0 || Boolean(overview)) && (
-                    <div ref={editMenuRef} className="relative">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setEditMenuOpen((v) => !v);
-                          setExportMenuOpen(false);
-                        }}
-                        aria-expanded={editMenuOpen}
-                        className={`inline-flex h-7 cursor-pointer items-center gap-1 whitespace-nowrap rounded-lg border px-2.5 text-[11px] font-bold transition ${
-                          markImportantMode || editAlignment
-                            ? 'border-amber-400 bg-amber-50 text-amber-800 dark:border-amber-600/70 dark:bg-amber-950/60 dark:text-amber-200'
-                            : editMenuOpen
-                              ? 'border-indigo-400 bg-indigo-50 text-indigo-700 dark:border-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-200'
-                              : 'border-slate-200/80 bg-slate-50 text-slate-700 hover:bg-slate-100 dark:border-slate-700/80 dark:bg-slate-800/80 dark:text-slate-200 dark:hover:bg-slate-800'
-                        }`}
-                      >
-                        {realigning || fixingTerms ? (
-                          <Loader2 className="h-3 w-3 animate-spin" />
-                        ) : (
-                          <PencilLine className="h-3 w-3" />
-                        )}
-                        {markImportantMode
-                          ? 'جاري تحديد المهم'
-                          : editAlignment
-                            ? 'جاري تعديل الربط'
-                            : realigning
-                              ? 'جاري الربط…'
-                              : fixingTerms
-                                ? 'جاري تصحيح المصطلحات…'
-                                : 'تعديل'}
-                        <ChevronDown className={`h-3 w-3 transition-transform ${editMenuOpen ? 'rotate-180' : ''}`} />
-                      </button>
+                  {hasSlides && segments.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setEditAlignment((v) => !v)}
+                      className={`inline-flex min-h-[38px] cursor-pointer items-center gap-1.5 rounded-[10px] border px-3 text-xs font-bold ${
+                        editAlignment
+                          ? 'border-amber-400 bg-amber-50 text-amber-900 dark:border-[#6b5417] dark:bg-[#241d0c] dark:text-[#fde68a]'
+                          : 'border-slate-300 bg-white text-slate-700 dark:border-[#33415f] dark:bg-[#172038] dark:text-[#c7d2fe]'
+                      }`}
+                    >
+                      <PencilLine className="h-3.5 w-3.5" />
+                      {editAlignment ? 'إنهاء تعديل الربط' : 'تعديل الربط'}
+                    </button>
+                  )}
 
-                      {editMenuOpen && (
-                        <div className="absolute left-0 top-full z-30 mt-1.5 w-52 overflow-hidden rounded-xl border border-slate-200 bg-white p-1 shadow-xl dark:border-slate-700 dark:bg-slate-900">
-                          {hasAudio && segments.length > 0 && (
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setMarkImportantMode((v) => !v);
-                                setEditMenuOpen(false);
-                              }}
-                              className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-right text-xs font-semibold text-slate-700 transition hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800"
-                            >
-                              <span className="inline-flex items-center gap-2">
-                                <Star className={`h-3.5 w-3.5 ${markImportantMode ? 'fill-amber-500 text-amber-500' : 'text-slate-400'}`} />
-                                {markImportantMode ? 'إنهاء تحديد المهم' : 'تحديد المهم يدوياً'}
-                              </span>
-                              {markImportantMode && <Check className="h-3.5 w-3.5 text-amber-500" />}
-                            </button>
-                          )}
-                          {hasSlides && segments.length > 0 && (
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setEditAlignment((v) => !v);
-                                setEditMenuOpen(false);
-                              }}
-                              className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-right text-xs font-semibold text-slate-700 transition hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800"
-                            >
-                              <span className="inline-flex items-center gap-2">
-                                <PencilLine className={`h-3.5 w-3.5 ${editAlignment ? 'text-amber-500' : 'text-slate-400'}`} />
-                                {editAlignment ? 'إنهاء تعديل الربط' : 'تعديل ربط السلايدات'}
-                              </span>
-                              {editAlignment && <Check className="h-3.5 w-3.5 text-amber-500" />}
-                            </button>
-                          )}
-                          {hasSlides && !isCloudOnly && (
-                            <button
-                              type="button"
-                              disabled={realigning}
-                              onClick={() => {
-                                setEditMenuOpen(false);
-                                handleRealign();
-                              }}
-                              className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 text-right text-xs font-semibold text-indigo-700 transition hover:bg-indigo-50 disabled:opacity-50 dark:text-indigo-300 dark:hover:bg-indigo-950/60"
-                            >
-                              {realigning ? (
-                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                              ) : (
-                                <Sparkles className="h-3.5 w-3.5" />
-                              )}
-                              {realigning ? 'جاري الربط…' : 'إعادة ربط السلايدات تلقائياً'}
-                            </button>
-                          )}
-                          {(segments.length > 0 || slideSummaries.length > 0 || Boolean(overview)) && (
-                            <button
-                              type="button"
-                              disabled={fixingTerms}
-                              onClick={() => {
-                                setEditMenuOpen(false);
-                                handleFixTerms();
-                              }}
-                              className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 text-right text-xs font-semibold text-emerald-700 transition hover:bg-emerald-50 disabled:opacity-50 dark:text-emerald-300 dark:hover:bg-emerald-950/60"
-                            >
-                              {fixingTerms ? (
-                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                              ) : (
-                                <Languages className="h-3.5 w-3.5" />
-                              )}
-                              {fixingTerms ? 'جاري الفحص والتصحيح…' : 'تصحيح المصطلحات الإنجليزية'}
-                            </button>
-                          )}
-                        </div>
+                  {hasSlides && !isCloudOnly && (
+                    <button
+                      type="button"
+                      disabled={realigning}
+                      onClick={() => {
+                        setMobileToolsOpen(false);
+                        handleRealign();
+                      }}
+                      className="inline-flex min-h-[38px] cursor-pointer items-center gap-1.5 rounded-[10px] border border-indigo-300 bg-indigo-50 px-3 text-xs font-bold text-indigo-700 disabled:opacity-50 dark:border-[#33415f] dark:bg-[#172038] dark:text-[#c7d2fe]"
+                    >
+                      {realigning ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Sparkles className="h-3.5 w-3.5" />
                       )}
-                    </div>
+                      {realigning ? 'جاري الربط…' : 'إعادة ربط السلايدات تلقائياً'}
+                    </button>
+                  )}
+
+                  {(segments.length > 0 || slideSummaries.length > 0 || Boolean(overview)) && (
+                    <button
+                      type="button"
+                      disabled={fixingTerms}
+                      onClick={() => {
+                        setMobileToolsOpen(false);
+                        handleFixTerms();
+                      }}
+                      className="inline-flex min-h-[38px] cursor-pointer items-center gap-1.5 rounded-[10px] border border-emerald-300 bg-emerald-50 px-3 text-xs font-bold text-emerald-700 disabled:opacity-50 dark:border-emerald-800/70 dark:bg-emerald-950/30 dark:text-emerald-300"
+                    >
+                      {fixingTerms ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Languages className="h-3.5 w-3.5" />
+                      )}
+                      {fixingTerms ? 'جاري الفحص…' : 'تصحيح المصطلحات الإنجليزية'}
+                    </button>
                   )}
                 </div>
+
+                {/* Permanent Cloud Slide Images Storage (Google Drive) — accessible even for audio-less lectures */}
+                {hasSlides && (
+                  <div className="flex flex-wrap items-center gap-2 border-t border-slate-100 pt-2.5 text-xs dark:border-[#26324d]">
+                    {slidesDriveStatus !== null && (
+                      <span
+                        className={`inline-flex min-h-[36px] items-center gap-1.5 rounded-[10px] border px-3 font-bold ${
+                          slidesDriveStatus === 'saved'
+                            ? 'border-emerald-300 bg-emerald-50 text-emerald-800 dark:border-emerald-800/60 dark:bg-emerald-950/30 dark:text-emerald-300'
+                            : slidesDriveStatus === 'failed'
+                            ? 'border-rose-300 bg-rose-50 text-rose-800 dark:border-rose-800/60 dark:bg-rose-950/30 dark:text-rose-300'
+                            : 'border-amber-300 bg-amber-50 text-amber-800 dark:border-amber-800/60 dark:bg-amber-950/30 dark:text-amber-300'
+                        }`}
+                      >
+                        {slidesDriveStatus === 'saved' && <Check className="h-3.5 w-3.5" />}
+                        السلايدات في Drive: {FILE_DRIVE_STATUS_LABELS[slidesDriveStatus]}
+                      </span>
+                    )}
+                    {user?.uid &&
+                      (!isCloudOnly || Boolean(localSlidesUrl)) &&
+                      slidesDriveStatus !== 'saved' && (
+                        <button
+                          type="button"
+                          disabled={driveSlidesSyncState !== 'idle'}
+                          onClick={() => handleSaveSlidesToDrive()}
+                          className="inline-flex min-h-[38px] cursor-pointer items-center gap-1.5 rounded-[10px] border border-indigo-300 bg-indigo-50 px-3 font-bold text-indigo-700 disabled:opacity-50 dark:border-[#33415f] dark:bg-[#172038] dark:text-[#c7d2fe]"
+                        >
+                          {driveSlidesSyncState === 'uploading' ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <Cloud className="h-3.5 w-3.5" />
+                          )}
+                          {driveSlidesSyncState === 'uploading'
+                            ? `جاري حفظ الصور في Drive… ${driveSlidesProgress}%`
+                            : slidesDriveStatus === 'failed'
+                            ? 'إعادة المحاولة'
+                            : 'حفظ صور السلايدات في Drive'}
+                        </button>
+                      )}
+                    {user?.uid && lecture.driveSlidesFileId && isCloudOnly && !pdfDoc && (
+                      <button
+                        type="button"
+                        disabled={driveSlidesSyncState !== 'idle'}
+                        onClick={() => handleLoadSlidesFromDrive()}
+                        className="inline-flex min-h-[38px] cursor-pointer items-center gap-1.5 rounded-[10px] bg-[#4f46e5] px-3 font-bold text-white disabled:opacity-50"
+                      >
+                        {driveSlidesSyncState === 'downloading' ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Cloud className="h-3.5 w-3.5" />
+                        )}
+                        تحميل السلايدات من Drive
+                      </button>
+                    )}
+                    {isCloudOnly && !pdfDoc && (
+                      <button
+                        type="button"
+                        disabled={driveSlidesSyncState !== 'idle'}
+                        onClick={() => attachSlidesInputRef.current?.click()}
+                        className="inline-flex min-h-[38px] cursor-pointer items-center gap-1.5 rounded-[10px] border border-amber-300 bg-amber-50 px-3 font-bold text-amber-800 disabled:opacity-50 dark:border-[#6b5417] dark:bg-[#241d0c] dark:text-[#fbbf24]"
+                      >
+                        <UploadCloud className="h-3.5 w-3.5" />
+                        إرفاق السلايدات (PDF)
+                      </button>
+                    )}
+                    {!user?.uid && (
+                      <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                        سجّل دخولك بحساب Google لحفظ صور السلايدات في Drive.
+                      </span>
+                    )}
+                    {driveSlidesError && (
+                      <p className="w-full font-semibold text-rose-600 dark:text-rose-400">
+                        {driveSlidesError}
+                      </p>
+                    )}
+                  </div>
+                )}
               </div>
             )}
+
             {realignError && (
               <p className="mt-2 border-t border-slate-100 pt-2 text-xs font-semibold text-rose-600 dark:border-slate-800 dark:text-rose-400">
                 {realignError}
@@ -3725,381 +4470,37 @@ export function LectureViewer({
                 {fixTermsError}
               </p>
             )}
-
-            {/* Collapsible mobile tools drawer */}
-            {mobileToolsOpen && (
-              <div className="mt-2.5 space-y-3 border-t border-slate-100 pt-3 md:hidden dark:border-slate-800">
-                <div className="flex items-center gap-1.5">
-                  <div className="relative min-w-0 flex-1">
-                    <Search className="pointer-events-none absolute top-1/2 right-3 h-4 w-4 -translate-y-1/2 text-slate-400" />
-                    <input
-                      type="text"
-                      dir="auto"
-                      value={searchQuery}
-                      onChange={(e) => setSearchQuery(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter' && searchMatches.length > 0) {
-                          e.preventDefault();
-                          jumpToSearchMatch(searchCursor + (e.shiftKey ? -1 : 1));
-                        }
-                      }}
-                      placeholder="دوّر في كلام المحاضرة أو السلايدات…"
-                      className="min-h-[42px] w-full rounded-xl border border-slate-200 bg-slate-50 pr-9 pl-8 text-sm text-slate-900 placeholder:text-right placeholder:text-slate-400 focus:border-indigo-500 focus:bg-white focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:focus:bg-slate-800"
-                    />
-                    {searchQuery && (
-                      <button
-                        type="button"
-                        onClick={() => setSearchQuery('')}
-                        aria-label="مسح البحث"
-                        className="absolute top-1/2 left-2.5 -translate-y-1/2 cursor-pointer text-slate-400"
-                      >
-                        <X className="h-4 w-4" />
-                      </button>
-                    )}
-                  </div>
-                  {normalizedQuery && (
-                    <div className="flex shrink-0 items-center gap-0.5 rounded-xl bg-slate-100 px-2 py-2 text-xs font-bold text-slate-700 dark:bg-slate-800 dark:text-slate-200">
-                      <span className="font-num px-1">
-                        {searchMatches.length ? `${Math.min(searchCursor + 1, searchMatches.length)}/${searchMatches.length}` : '0'}
-                      </span>
-                      <button
-                        type="button"
-                        disabled={!searchMatches.length}
-                        onClick={() => jumpToSearchMatch(searchCursor - 1)}
-                        className="cursor-pointer rounded p-0.5 disabled:opacity-35"
-                      >
-                        <ChevronUp className="h-4 w-4" />
-                      </button>
-                      <button
-                        type="button"
-                        disabled={!searchMatches.length}
-                        onClick={() => jumpToSearchMatch(searchCursor + 1)}
-                        className="cursor-pointer rounded p-0.5 disabled:opacity-35"
-                      >
-                        <ChevronDown className="h-4 w-4" />
-                      </button>
-                    </div>
-                  )}
-                </div>
-
-                {hasAudio && effectiveViewMode !== 'summary' && (
-                  <div className="grid grid-cols-2 gap-2 text-xs">
-                    <button
-                      type="button"
-                      onClick={() => setOnlyImp((v) => !v)}
-                      aria-pressed={onlyImp}
-                      className={`flex min-h-[40px] cursor-pointer items-center justify-center gap-1.5 rounded-xl border font-bold transition ${
-                        onlyImp
-                          ? 'border-amber-400/80 bg-amber-50 text-amber-800 dark:border-amber-600/60 dark:bg-amber-950/50 dark:text-amber-200'
-                          : 'border-slate-200 bg-slate-50 text-slate-700 dark:border-slate-700/70 dark:bg-slate-800/70 dark:text-slate-200'
-                      }`}
-                    >
-                      <Star className={`h-3.5 w-3.5 ${onlyImp ? 'fill-amber-500 text-amber-500' : 'text-slate-400'}`} />
-                      المهم بس
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setOnlyExtra((v) => !v)}
-                      aria-pressed={onlyExtra}
-                      className={`flex min-h-[40px] cursor-pointer items-center justify-center gap-1.5 rounded-xl border font-bold transition ${
-                        onlyExtra
-                          ? 'border-indigo-400/80 bg-indigo-50 text-indigo-800 dark:border-indigo-600/60 dark:bg-indigo-950/50 dark:text-indigo-200'
-                          : 'border-slate-200 bg-slate-50 text-slate-700 dark:border-slate-700/70 dark:bg-slate-800/70 dark:text-slate-200'
-                      }`}
-                    >
-                      <Lightbulb className={`h-3.5 w-3.5 ${onlyExtra ? 'text-indigo-500 dark:text-indigo-400' : 'text-slate-400'}`} />
-                      الشرح الزيادة
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setHideSide((v) => !v)}
-                      aria-pressed={hideSide}
-                      className={`flex min-h-[40px] cursor-pointer items-center justify-center gap-1.5 rounded-xl border font-bold transition ${
-                        hideSide
-                          ? 'border-slate-400 bg-slate-200 text-slate-900 dark:border-slate-500 dark:bg-slate-700 dark:text-white'
-                          : 'border-slate-200 bg-slate-50 text-slate-700 dark:border-slate-700/70 dark:bg-slate-800/70 dark:text-slate-200'
-                      }`}
-                    >
-                      اخفي الجانبي
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setFollow((v) => !v)}
-                      aria-pressed={follow}
-                      className={`flex min-h-[40px] cursor-pointer items-center justify-center gap-1.5 rounded-xl border font-bold transition ${
-                        follow
-                          ? 'border-indigo-400/80 bg-indigo-50 text-indigo-800 dark:border-indigo-600/60 dark:bg-indigo-950/50 dark:text-indigo-200'
-                          : 'border-slate-200 bg-slate-50 text-slate-700 dark:border-slate-700/70 dark:bg-slate-800/70 dark:text-slate-200'
-                      }`}
-                    >
-                      <span className={`h-2 w-2 rounded-full ${follow ? 'bg-indigo-500 dark:bg-indigo-400' : 'bg-slate-400'}`} />
-                      تابع الصوت
-                    </button>
-                  </div>
-                )}
-
-                <div className="flex flex-wrap items-center gap-2">
-                  {hasAudio && effectiveViewMode !== 'summary' && (
-                    <>
-                      <button
-                        type="button"
-                        onClick={() => setFontSize((s) => Math.max(0.88, Number((s - 0.1).toFixed(2))))}
-                        className="min-h-[40px] cursor-pointer rounded-xl bg-slate-100 px-3.5 text-xs font-bold text-slate-700 dark:bg-slate-800 dark:text-slate-200"
-                      >
-                        أ-
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setFontSize((s) => Math.min(1.65, Number((s + 0.1).toFixed(2))))}
-                        className="min-h-[40px] cursor-pointer rounded-xl bg-slate-100 px-3.5 text-xs font-bold text-slate-700 dark:bg-slate-800 dark:text-slate-200"
-                      >
-                        أ+
-                      </button>
-                    </>
-                  )}
-                  <button
-                    type="button"
-                    onClick={handleCopyFormatted}
-                    className="inline-flex min-h-[40px] flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-xl bg-slate-100 px-3 text-xs font-bold text-slate-700 dark:bg-slate-800 dark:text-slate-200"
-                  >
-                    <Copy className="h-3.5 w-3.5" />
-                    {copied ? 'تم النسخ' : 'نسخ'}
-                  </button>
-                  {segments.length > 0 && (
-                    <button
-                      type="button"
-                      onClick={handleCopyTranscriptBySlide}
-                      className="inline-flex min-h-[40px] flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-xl bg-slate-100 px-3 text-xs font-bold text-slate-700 dark:bg-slate-800 dark:text-slate-200"
-                    >
-                      {copiedTranscript ? (
-                        <Check className="h-3.5 w-3.5 text-emerald-600" />
-                      ) : (
-                        <FileText className="h-3.5 w-3.5" />
-                      )}
-                      {copiedTranscript ? 'تم النسخ' : `نسخ التفريغ بالـ${unitPlural}`}
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    onClick={() => downloadLectureMarkdown(lecture)}
-                    className="inline-flex min-h-[40px] flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-xl bg-slate-100 px-3 text-xs font-bold text-slate-700 dark:bg-slate-800 dark:text-slate-200"
-                  >
-                    <Download className="h-3.5 w-3.5" />
-                    Markdown
-                  </button>
-                  {hasSlides && (
-                    <div className="flex w-full gap-2">
-                      <button
-                        type="button"
-                        onClick={() => setLayoutMode('stage')}
-                        className={`flex min-h-[40px] flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-xl text-xs font-bold ${
-                          layoutMode === 'stage'
-                            ? 'bg-indigo-600 text-white'
-                            : 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-200'
-                        }`}
-                      >
-                        <PanelLeft className="h-3.5 w-3.5" />
-                        سلايد ثابت
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setLayoutMode('cards')}
-                        className={`flex min-h-[40px] flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-xl text-xs font-bold ${
-                          layoutMode === 'cards'
-                            ? 'bg-indigo-600 text-white'
-                            : 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-200'
-                        }`}
-                      >
-                        <LayoutGrid className="h-3.5 w-3.5" />
-                        كل البطاقات
-                      </button>
-                    </div>
-                  )}
-                  {hasAudio && segments.length > 0 && (
-                    <button
-                      type="button"
-                      onClick={() => setMarkImportantMode((v) => !v)}
-                      className={`inline-flex min-h-[40px] cursor-pointer items-center justify-center gap-1.5 rounded-xl px-3 text-xs font-bold ${
-                        markImportantMode
-                          ? 'bg-amber-100 text-amber-900 dark:bg-amber-900/60 dark:text-amber-100'
-                          : 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-200'
-                      }`}
-                    >
-                      <Star className={`h-3.5 w-3.5 ${markImportantMode ? 'fill-amber-500 text-amber-600' : ''}`} />
-                      {markImportantMode ? 'إنهاء التحديد' : 'تحديد المهم'}
-                    </button>
-                  )}
-                  {hasSlides && segments.length > 0 && (
-                    <button
-                      type="button"
-                      onClick={() => setEditAlignment((v) => !v)}
-                      className={`inline-flex min-h-[40px] cursor-pointer items-center justify-center gap-1.5 rounded-xl px-3 text-xs font-bold ${
-                        editAlignment
-                          ? 'bg-amber-100 text-amber-900 dark:bg-amber-900/60 dark:text-amber-100'
-                          : 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-200'
-                      }`}
-                    >
-                      <PencilLine className="h-3.5 w-3.5" />
-                      {editAlignment ? 'إنهاء التعديل' : 'تعديل الربط'}
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    onClick={handleExportPdfBooklet}
-                    className="inline-flex min-h-[40px] cursor-pointer items-center justify-center gap-1.5 rounded-xl bg-slate-100 px-3 text-xs font-bold text-slate-700 dark:bg-slate-800 dark:text-slate-200"
-                  >
-                    <Printer className="h-3.5 w-3.5" />
-                    ملزمة PDF
-                  </button>
-                </div>
-              </div>
-            )}
           </div>
 
-          {/* Compact collapsible utility strip: all 4 chips visible on mobile with zero horizontal scroll */}
+          {/* Utility panels container below the single-row toolbar */}
           <div className="mb-3 print:hidden">
-            <div className="grid grid-cols-2 gap-2 sm:flex sm:flex-wrap sm:items-center">
-              {lecture.result.quality && (
-                <button
-                  type="button"
-                  aria-expanded={activeTopPanel === 'quality'}
-                  onClick={() =>
-                    setActiveTopPanel((cur) => (cur === 'quality' ? null : 'quality'))
-                  }
-                  className={`inline-flex min-h-[38px] w-full sm:w-auto cursor-pointer items-center justify-between sm:justify-start gap-1.5 rounded-xl border px-2.5 sm:px-3 text-xs font-bold transition ${
-                    activeTopPanel === 'quality'
-                      ? 'border-indigo-500 bg-indigo-600 text-white dark:border-indigo-400'
-                      : 'border-slate-200/90 bg-white text-slate-700 hover:border-indigo-300 hover:bg-indigo-50/50 dark:border-slate-700/80 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800'
-                  }`}
-                >
-                  <span className="inline-flex min-w-0 items-center gap-1.5">
-                    <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
-                    <span className="truncate">
-                      الجودة{' '}
-                      <span dir="ltr" className="font-num">
-                        {lecture.result.quality.score}/100
-                      </span>
-                    </span>
-                  </span>
-                  {activeTopPanel === 'quality' ? (
-                    <ChevronUp className="h-3.5 w-3.5 shrink-0" />
-                  ) : (
-                    <ChevronDown className="h-3.5 w-3.5 shrink-0 opacity-60" />
-                  )}
-                </button>
-              )}
 
-              {(overview || slideSummaries.length > 0) && (
-                <button
-                  type="button"
-                  aria-expanded={activeTopPanel === 'overview'}
-                  onClick={() =>
-                    setActiveTopPanel((cur) => (cur === 'overview' ? null : 'overview'))
-                  }
-                  className={`inline-flex min-h-[38px] w-full sm:w-auto cursor-pointer items-center justify-between sm:justify-start gap-1.5 rounded-xl border px-2.5 sm:px-3 text-xs font-bold transition ${
-                    activeTopPanel === 'overview'
-                      ? 'border-indigo-500 bg-indigo-600 text-white dark:border-indigo-400'
-                      : 'border-slate-200/90 bg-white text-slate-700 hover:border-indigo-300 hover:bg-indigo-50/50 dark:border-slate-700/80 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800'
-                  }`}
-                >
-                  <span className="inline-flex min-w-0 items-center gap-1.5">
-                    <BookOpenText className="h-3.5 w-3.5 shrink-0" />
-                    <span className="truncate">نظرة عامة والفهرس</span>
-                  </span>
-                  {activeTopPanel === 'overview' ? (
-                    <ChevronUp className="h-3.5 w-3.5 shrink-0" />
-                  ) : (
-                    <ChevronDown className="h-3.5 w-3.5 shrink-0 opacity-60" />
-                  )}
-                </button>
-              )}
-
-              <button
-                type="button"
-                aria-expanded={activeTopPanel === 'studykit'}
-                onClick={() =>
-                  setActiveTopPanel((cur) => (cur === 'studykit' ? null : 'studykit'))
-                }
-                className={`inline-flex min-h-[38px] w-full sm:w-auto cursor-pointer items-center justify-between sm:justify-start gap-1.5 rounded-xl border px-2.5 sm:px-3 text-xs font-bold transition ${
-                  activeTopPanel === 'studykit'
-                    ? 'border-indigo-500 bg-indigo-600 text-white dark:border-indigo-400'
-                    : 'border-slate-200/90 bg-white text-slate-700 hover:border-indigo-300 hover:bg-indigo-50/50 dark:border-slate-700/80 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800'
-                }`}
+            {markImportantMode && (
+              <div
+                role="status"
+                className="sticky top-[56px] z-20 mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-[14px] border border-amber-300 bg-amber-50/95 px-3.5 py-2.5 text-xs font-semibold text-amber-950 backdrop-blur dark:border-[#6b5417] dark:bg-[#241d0c]/95 dark:text-[#fde68a]"
               >
                 <span className="inline-flex min-w-0 items-center gap-1.5">
-                  <Sparkles className="h-3.5 w-3.5 shrink-0" />
-                  <span className="truncate">
-                    المراجعة
-                    <span className="hidden sm:inline"> والاختبار</span>
-                    {studyKit &&
-                      (studyKit.quiz.length > 0 || studyKit.flashcards.length > 0) && (
-                        <span className="font-num mr-1 opacity-80">
-                          ({studyKit.quiz.length + studyKit.flashcards.length})
-                        </span>
-                      )}
+                  <Highlighter className="h-4 w-4 shrink-0 text-amber-600 dark:text-[#fbbf24]" />
+                  <span>
+                    وضع الهايلايت شغّال — اضغط على أي جملة عشان تلونها كمهمة أو تشيل التحديد
+                    {importantItems.length > 0 && (
+                      <span className="font-num mr-1.5 opacity-80">
+                        ({importantItems.length})
+                      </span>
+                    )}
                   </span>
                 </span>
-                {activeTopPanel === 'studykit' ? (
-                  <ChevronUp className="h-3.5 w-3.5 shrink-0" />
-                ) : (
-                  <ChevronDown className="h-3.5 w-3.5 shrink-0 opacity-60" />
-                )}
-              </button>
-
-              {hasAudio && importantItems.length > 0 && (
                 <button
                   type="button"
-                  aria-expanded={activeTopPanel === 'points'}
-                  onClick={() =>
-                    setActiveTopPanel((cur) => (cur === 'points' ? null : 'points'))
-                  }
-                  className={`inline-flex min-h-[38px] w-full sm:w-auto cursor-pointer items-center justify-between sm:justify-start gap-1.5 rounded-xl border px-2.5 sm:px-3 text-xs font-bold transition ${
-                    activeTopPanel === 'points'
-                      ? 'border-amber-500 bg-amber-500 text-white dark:border-amber-400 dark:bg-amber-600'
-                      : 'border-amber-200/90 bg-amber-50/70 text-amber-900 hover:border-amber-400 hover:bg-amber-100/70 dark:border-amber-800/60 dark:bg-amber-950/40 dark:text-amber-200'
-                  }`}
+                  onClick={() => setMarkImportantMode(false)}
+                  className="inline-flex min-h-[36px] shrink-0 cursor-pointer items-center gap-1 rounded-[10px] bg-[#4f46e5] px-3.5 text-xs font-bold text-white transition hover:bg-indigo-700"
                 >
-                  <span className="inline-flex min-w-0 items-center gap-1.5">
-                    <Star
-                      className={`h-3.5 w-3.5 shrink-0 ${
-                        activeTopPanel === 'points'
-                          ? 'fill-white text-white'
-                          : 'fill-amber-400 text-amber-500'
-                      }`}
-                    />
-                    <span className="truncate">
-                      النقاط المهمة (<span className="font-num">{importantItems.length}</span>)
-                    </span>
-                  </span>
-                  {activeTopPanel === 'points' ? (
-                    <ChevronUp className="h-3.5 w-3.5 shrink-0" />
-                  ) : (
-                    <ChevronDown className="h-3.5 w-3.5 shrink-0 opacity-70" />
-                  )}
+                  <Check className="h-3.5 w-3.5" />
+                  تم
                 </button>
-              )}
-
-              {slideSummaries.length === 0 && (
-                <button
-                  type="button"
-                  disabled={generatingSummaries}
-                  onClick={handleGenerateSummaries}
-                  className="col-span-2 sm:col-span-1 inline-flex min-h-[38px] cursor-pointer items-center justify-center gap-1.5 rounded-xl bg-indigo-600 px-3 text-xs font-bold text-white hover:bg-indigo-700 disabled:opacity-50"
-                >
-                  {generatingSummaries ? (
-                    <>
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                      جاري التلخيص…
-                    </>
-                  ) : (
-                    <>
-                      <ListChecks className="h-3.5 w-3.5" />
-                      ولّد ملخص منظم
-                    </>
-                  )}
-                </button>
-              )}
-            </div>
+              </div>
+            )}
 
             {summaryError && (
               <p className="mt-2 text-xs font-semibold text-rose-600 dark:text-rose-400">
@@ -4206,7 +4607,42 @@ export function LectureViewer({
               </div>
             )}
 
-            {activeTopPanel === 'points' && hasAudio && importantItems.length > 0 && (
+            {activeTopPanel === 'points' && importantItems.length === 0 && (
+              <section className="mt-3 rounded-2xl border border-amber-200/80 bg-amber-50/40 p-4 sm:p-5 dark:border-amber-800/50 dark:bg-amber-950/20">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-2 text-sm font-bold text-slate-900 dark:text-slate-100">
+                    <Star className="h-4 w-4 shrink-0 text-amber-500" />
+                    مفيش نقاط محددة كمهمة لسه
+                  </span>
+                  <div className="flex items-center gap-2">
+                    {segments.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (viewMode === 'summary') setViewMode('both');
+                          setMarkImportantMode(true);
+                          setActiveTopPanel(null);
+                        }}
+                        className="inline-flex min-h-[36px] cursor-pointer items-center gap-1.5 rounded-[10px] bg-amber-500 px-3 text-xs font-bold text-white hover:bg-amber-600"
+                      >
+                        <Highlighter className="h-3.5 w-3.5" />
+                        تحديد المهم
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setActiveTopPanel(null)}
+                      aria-label="طي النقاط المهمة"
+                      className="inline-flex h-8 w-8 cursor-pointer items-center justify-center rounded-lg text-slate-500 hover:bg-amber-100/70 dark:hover:bg-amber-900/40"
+                    >
+                      <ChevronUp className="h-4 w-4" />
+                    </button>
+                  </div>
+                </div>
+              </section>
+            )}
+
+            {activeTopPanel === 'points' && importantItems.length > 0 && (
               <section className="mt-3 rounded-2xl border border-amber-200/80 bg-amber-50/40 p-4 sm:p-5 dark:border-amber-800/50 dark:bg-amber-950/20">
                 <div className="flex items-center justify-between gap-2">
                   <span className="inline-flex items-center gap-2 text-sm font-bold text-slate-900 sm:text-base dark:text-slate-100">
@@ -4253,29 +4689,29 @@ export function LectureViewer({
             )}
           </div>
 
-          {/* Pinned Single Slide Stage Mode (Default when slides exist) */}
+          {/* Pinned Single Slide Stage Mode (Single-elevation surface matching مهم المادة) */}
           {effectiveLayoutMode === 'stage' && currentGroup && (
-            <section className="scroll-mt-24 grid gap-4 rounded-2xl border border-slate-200 bg-white p-3.5 sm:p-4 md:grid-cols-12 md:items-start dark:border-slate-800 dark:bg-slate-900/90">
+            <section className="scroll-mt-24 grid gap-5 rounded-[14px] border border-slate-200 bg-white p-4 sm:p-5 md:grid-cols-12 md:items-start dark:border-[#26324d] dark:bg-[#121a2e]">
               {/* Pinned Slide Column + Personal Notes */}
               <div className="min-w-0 space-y-3 md:sticky md:top-20 md:col-span-6">
-                {/* Slide Navigation Bar */}
-                <div className="relative z-10 flex min-w-0 items-center justify-between gap-2 rounded-xl border border-slate-200/80 bg-slate-50 px-2.5 py-1.5 dark:border-slate-700/70 dark:bg-slate-800/70">
+                {/* Slide Navigation Bar — hairline bottom border, zero nested card box */}
+                <div className="relative z-10 flex min-w-0 items-center justify-between gap-2 border-b border-slate-200/80 pb-2.5 dark:border-[#26324d]">
                   <button
                     type="button"
                     disabled={safeCurrentSlide <= 1}
                     onClick={() => setCurrentSlide((s) => Math.max(1, s - 1))}
                     aria-label="السلايد السابق"
-                    className="inline-flex h-9 w-9 shrink-0 cursor-pointer items-center justify-center rounded-lg bg-white text-slate-700 shadow-xs transition hover:bg-indigo-50 hover:text-indigo-700 disabled:cursor-not-allowed disabled:opacity-40 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-700"
+                    className="inline-flex h-10 w-10 shrink-0 cursor-pointer items-center justify-center rounded-[10px] border border-slate-300 bg-white text-slate-700 transition hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-40 dark:border-[#33415f] dark:bg-[#172038] dark:text-[#c7d2fe] dark:hover:bg-[#1f2b49]"
                   >
                     <ChevronRight className="h-4 w-4" />
                   </button>
 
-                  <div className="flex min-w-0 flex-1 items-center gap-1.5 text-xs font-bold text-slate-700 dark:text-slate-200">
+                  <div className="flex min-w-0 flex-1 items-center gap-1.5 text-xs font-bold text-slate-700 dark:text-[#eef2ff]">
                     <select
                       aria-label={`اختر ${unitLabel}`}
                       value={safeCurrentSlide}
                       onChange={(e) => setCurrentSlide(Number(e.target.value))}
-                      className="w-full min-w-0 max-w-full flex-1 cursor-pointer truncate rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-xs font-bold text-slate-800 focus:border-indigo-500 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                      className="min-h-[40px] w-full min-w-0 max-w-full flex-1 cursor-pointer truncate rounded-[10px] border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-bold text-slate-800 focus:border-[#4f46e5] focus:outline-none dark:border-[#33415f] dark:bg-[#172038] dark:text-[#eef2ff]"
                     >
                       {slideGroups.map((g) => (
                         <option key={g.slideNumber} value={g.slideNumber}>
@@ -4283,7 +4719,7 @@ export function LectureViewer({
                         </option>
                       ))}
                     </select>
-                    <span dir="ltr" className="font-num shrink-0 text-[11px] text-slate-500 dark:text-slate-400">
+                    <span dir="ltr" className="font-num shrink-0 text-[11px] text-slate-500 dark:text-[#8b97b3]">
                       / {slideCount}
                     </span>
                   </div>
@@ -4293,16 +4729,18 @@ export function LectureViewer({
                     disabled={safeCurrentSlide >= slideCount}
                     onClick={() => setCurrentSlide((s) => Math.min(slideCount, s + 1))}
                     aria-label="السلايد التالي"
-                    className="inline-flex h-9 w-9 shrink-0 cursor-pointer items-center justify-center rounded-lg bg-white text-slate-700 shadow-xs transition hover:bg-indigo-50 hover:text-indigo-700 disabled:cursor-not-allowed disabled:opacity-40 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-700"
+                    className="inline-flex h-10 w-10 shrink-0 cursor-pointer items-center justify-center rounded-[10px] border border-slate-300 bg-white text-slate-700 transition hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-40 dark:border-[#33415f] dark:bg-[#172038] dark:text-[#c7d2fe] dark:hover:bg-[#1f2b49]"
                   >
                     <ChevronLeft className="h-4 w-4" />
                   </button>
                 </div>
 
                 {(!isCloudOnly || Boolean(pdfDoc)) &&
-                  (isPptSlides ? (
+                  (isPptSlides && !isCloudOnly ? (
                     <PptSlideView
                       disableSticky
+                      eager
+                      onRefreshToken={fetchLecture}
                       asset={
                         lecture.result?.slideAssets?.find(
                           (a) => a.slide === safeCurrentSlide
@@ -4323,6 +4761,16 @@ export function LectureViewer({
                       pdf={pdfDoc}
                       pageNumber={safeCurrentSlide}
                       totalSlides={slideCount}
+                      eager
+                      pdfStatus={slidePdfStatus}
+                      onRetryPdf={() => {
+                        if (isCloudOnly && lecture.driveSlidesFileId) {
+                          handleLoadSlidesFromDrive();
+                          return;
+                        }
+                        setPdfLoadError(false);
+                        setPdfRetryKey((k) => k + 1);
+                      }}
                     />
                   ))}
 
@@ -4496,10 +4944,10 @@ export function LectureViewer({
                                         let tone = 'hover:underline hover:decoration-dotted';
                                         if (seg.important) {
                                           tone =
-                                            'bg-amber-200/80 font-semibold text-slate-900 px-1 dark:bg-amber-500/30 dark:text-amber-50';
+                                            'bg-amber-200/85 font-semibold text-slate-900 px-1 dark:bg-[#3d2e0b] dark:text-[#fde68a]';
                                         } else if (seg.kind === 'extra') {
                                           tone =
-                                            'bg-indigo-50 text-slate-900 px-0.5 dark:bg-indigo-950/60 dark:text-slate-100';
+                                            'bg-indigo-50 text-slate-900 px-0.5 dark:bg-[#172038] dark:text-[#c7d2fe]';
                                         } else if (seg.kind === 'side') {
                                           tone = 'opacity-60 text-[0.92em]';
                                         } else if (seg.low) {
@@ -4519,11 +4967,19 @@ export function LectureViewer({
                                               ref={(el) => {
                                                 segRefs.current[index] = el;
                                               }}
-                                              onClick={() =>
-                                                seekTo(seg.start, index, seg.slide)
-                                              }
+                                              onClick={() => {
+                                                if (markImportantMode && !editAlignment) {
+                                                  handleToggleImportant(index);
+                                                } else {
+                                                  seekTo(seg.start, index, seg.slide);
+                                                }
+                                              }}
                                               title={
-                                                seg.important
+                                                markImportantMode && !editAlignment
+                                                  ? seg.important
+                                                    ? 'اضغط لإزالة الهايلايت'
+                                                    : 'اضغط لعمل هايلايت على الجملة'
+                                                  : seg.important
                                                   ? seg.why || 'مهم'
                                                   : seg.low
                                                   ? 'الصوت هنا مش واضح'
@@ -4531,7 +4987,11 @@ export function LectureViewer({
                                                   ? 'شرح أو مثال زيادة'
                                                   : undefined
                                               }
-                                              className={`group/seg cursor-pointer rounded-sm ${tone} ${activeClass}`}
+                                              className={`group/seg cursor-pointer rounded-sm transition-colors ${tone} ${
+                                                markImportantMode && !editAlignment
+                                                  ? 'hover:bg-amber-100/90 dark:hover:bg-amber-900/40'
+                                                  : ''
+                                              } ${activeClass}`}
                                             >
                                               {seg.pauseBefore && seg.pauseBefore >= 5 && (
                                                 <span className="mx-1 inline-block rounded bg-slate-100 px-1.5 py-0.5 align-middle text-[10px] font-medium text-slate-500 dark:bg-slate-800 dark:text-slate-400">
@@ -4547,10 +5007,10 @@ export function LectureViewer({
                                                   }}
                                                   title={seg.important ? 'إزالة من النقط المهمة' : 'تحديد كمهم للامتحان'}
                                                   aria-label={seg.important ? 'إزالة من النقط المهمة' : 'تحديد كمهم للامتحان'}
-                                                  className="mx-0.5 inline-flex cursor-pointer items-center justify-center rounded p-0.5 align-middle transition hover:bg-amber-100 dark:hover:bg-amber-900/50"
+                                                  className="mx-0.5 inline-flex cursor-pointer items-center justify-center rounded p-1 align-middle transition hover:bg-amber-100 dark:hover:bg-amber-900/50"
                                                 >
                                                   <Star
-                                                    className={`h-3 w-3 ${
+                                                    className={`h-3.5 w-3.5 ${
                                                       seg.important
                                                         ? 'fill-amber-500 text-amber-600'
                                                         : 'text-slate-400 hover:text-amber-500'
@@ -4618,10 +5078,10 @@ export function LectureViewer({
                 <section
                   key={group.slideNumber}
                   id={`s${group.slideNumber}`}
-                  className={`scroll-mt-28 rounded-2xl border bg-white break-inside-avoid dark:bg-slate-900/90 ${
+                  className={`scroll-mt-28 rounded-[14px] border bg-white break-inside-avoid dark:bg-[#121a2e] ${
                     isDeepLinkedSlide
-                      ? 'border-indigo-400 ring-2 ring-indigo-500/20 dark:border-indigo-500'
-                      : 'border-slate-200 dark:border-slate-800'
+                      ? 'border-[#4f46e5] ring-2 ring-[#4f46e5]/25'
+                      : 'border-slate-200 dark:border-[#26324d]'
                   } ${
                     hasSlides
                       ? 'grid gap-5 p-4 sm:p-5 lg:grid-cols-2 lg:items-start'
@@ -4630,9 +5090,10 @@ export function LectureViewer({
                 >
                   {hasSlides && (!isCloudOnly || Boolean(pdfDoc)) ? (
                     <div className="space-y-3 lg:sticky lg:top-20">
-                      {isPptSlides ? (
+                      {isPptSlides && !isCloudOnly ? (
                         <PptSlideView
                           disableSticky
+                          onRefreshToken={fetchLecture}
                           asset={
                             lecture.result?.slideAssets?.find(
                               (a) => a.slide === group.slideNumber
@@ -4653,6 +5114,15 @@ export function LectureViewer({
                           pdf={pdfDoc}
                           pageNumber={group.slideNumber}
                           totalSlides={slideCount}
+                          pdfStatus={slidePdfStatus}
+                          onRetryPdf={() => {
+                            if (isCloudOnly && lecture.driveSlidesFileId) {
+                              handleLoadSlidesFromDrive();
+                              return;
+                            }
+                            setPdfLoadError(false);
+                            setPdfRetryKey((k) => k + 1);
+                          }}
                         />
                       )}
                       <SlideNoteBox
@@ -4773,10 +5243,10 @@ export function LectureViewer({
                                     let tone = 'hover:underline hover:decoration-dotted';
                                     if (seg.important) {
                                       tone =
-                                        'bg-amber-200/80 font-semibold text-slate-900 px-1 dark:bg-amber-500/30 dark:text-amber-50';
+                                        'bg-amber-200/85 font-semibold text-slate-900 px-1 dark:bg-[#3d2e0b] dark:text-[#fde68a]';
                                     } else if (seg.kind === 'extra') {
                                       tone =
-                                        'bg-indigo-50 text-slate-900 px-0.5 dark:bg-indigo-950/60 dark:text-slate-100';
+                                        'bg-indigo-50 text-slate-900 px-0.5 dark:bg-[#172038] dark:text-[#c7d2fe]';
                                     } else if (seg.kind === 'side') {
                                       tone = 'opacity-60 text-[0.92em]';
                                     } else if (seg.low) {
@@ -4796,9 +5266,19 @@ export function LectureViewer({
                                         ref={(el) => {
                                           segRefs.current[index] = el;
                                         }}
-                                        onClick={() => seekTo(seg.start, index, seg.slide)}
+                                        onClick={() => {
+                                          if (markImportantMode && !editAlignment) {
+                                            handleToggleImportant(index);
+                                          } else {
+                                            seekTo(seg.start, index, seg.slide);
+                                          }
+                                        }}
                                         title={
-                                          seg.important
+                                          markImportantMode && !editAlignment
+                                            ? seg.important
+                                              ? 'اضغط لإزالة الهايلايت'
+                                              : 'اضغط لعمل هايلايت على الجملة'
+                                            : seg.important
                                             ? seg.why || 'مهم'
                                             : seg.low
                                             ? 'الصوت هنا مش واضح'
@@ -4806,7 +5286,11 @@ export function LectureViewer({
                                             ? 'شرح أو مثال زيادة'
                                             : undefined
                                         }
-                                        className={`cursor-pointer rounded-sm ${tone} ${activeClass}`}
+                                        className={`cursor-pointer rounded-sm transition-colors ${tone} ${
+                                          markImportantMode && !editAlignment
+                                            ? 'hover:bg-amber-100/90 dark:hover:bg-amber-900/40'
+                                            : ''
+                                        } ${activeClass}`}
                                       >
                                         {seg.pauseBefore && seg.pauseBefore >= 5 && (
                                           <span className="mx-1 inline-block rounded bg-slate-100 px-1.5 py-0.5 align-middle text-[10px] font-medium text-slate-500 dark:bg-slate-800 dark:text-slate-400">
@@ -4822,10 +5306,10 @@ export function LectureViewer({
                                             }}
                                             title={seg.important ? 'إزالة من النقط المهمة' : 'تحديد كمهم للامتحان'}
                                             aria-label={seg.important ? 'إزالة من النقط المهمة' : 'تحديد كمهم للامتحان'}
-                                            className="mx-0.5 inline-flex cursor-pointer items-center justify-center rounded p-0.5 align-middle transition hover:bg-amber-100 dark:hover:bg-amber-900/50"
+                                            className="mx-0.5 inline-flex cursor-pointer items-center justify-center rounded p-1 align-middle transition hover:bg-amber-100 dark:hover:bg-amber-900/50"
                                           >
                                             <Star
-                                              className={`h-3 w-3 ${
+                                              className={`h-3.5 w-3.5 ${
                                                 seg.important
                                                   ? 'fill-amber-500 text-amber-600'
                                                   : 'text-slate-400 hover:text-amber-500'
@@ -4881,10 +5365,10 @@ export function LectureViewer({
             </div>
           )}
 
-          {/* Compact Bottom Audio Player (server stream OR permanent IndexedDB copy) */}
+          {/* Compact Bottom Audio Player matching مهم المادة */}
           {hasAudioFile && effectiveAudioSrc && (
-            <div className="fixed inset-x-0 bottom-0 z-30 border-t border-slate-200 bg-white/95 px-3 py-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] backdrop-blur dark:border-slate-800 dark:bg-slate-900/95 print:hidden">
-              <div className="mx-auto max-w-4xl">
+            <div className="fixed inset-x-0 bottom-0 z-30 border-t border-slate-200 bg-white/95 px-3 py-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] backdrop-blur dark:border-[#26324d] dark:bg-[#0b1120]/95 print:hidden">
+              <div className="mx-auto max-w-[960px]">
                 <AudioTimelineBar
                   segments={segments}
                   duration={audioDuration || durationSec}
@@ -4917,7 +5401,7 @@ export function LectureViewer({
                     type="button"
                     dir="ltr"
                     onClick={cyclePlaybackRate}
-                    className="font-num min-h-[38px] shrink-0 cursor-pointer rounded-lg bg-slate-100 px-3 text-xs font-bold text-slate-800 sm:hidden dark:bg-slate-800 dark:text-slate-100"
+                    className="font-num min-h-[40px] shrink-0 cursor-pointer rounded-[10px] border border-slate-300 bg-white px-3 text-xs font-bold text-slate-800 sm:hidden dark:border-[#33415f] dark:bg-[#172038] dark:text-[#c7d2fe]"
                   >
                     {playbackRate}x
                   </button>
@@ -4929,10 +5413,10 @@ export function LectureViewer({
                         type="button"
                         aria-pressed={playbackRate === rate}
                         onClick={() => applyPlaybackRate(rate)}
-                        className={`font-num cursor-pointer rounded-lg px-2 py-1 text-xs font-bold transition ${
+                        className={`font-num cursor-pointer rounded-[8px] border px-2 py-1 text-xs font-bold transition ${
                           playbackRate === rate
-                            ? 'bg-indigo-600 text-white'
-                            : 'bg-slate-100 text-slate-600 hover:bg-slate-200 dark:bg-slate-800 dark:text-slate-300'
+                            ? 'border-[#4f46e5] bg-[#4f46e5] text-white'
+                            : 'border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100 dark:border-[#33415f] dark:bg-[#172038] dark:text-[#c7d2fe] dark:hover:bg-[#1f2b49]'
                         }`}
                       >
                         {rate}x
@@ -4973,12 +5457,12 @@ export function LectureViewer({
                   </div>
                   {user?.uid && (
                     <div className="mr-auto flex flex-wrap items-center gap-2">
-                      {lecture?.driveAudioFileId ? (
+                      {audioDriveStatus === 'saved' ? (
                         <span className="inline-flex items-center gap-1 font-semibold text-emerald-700 dark:text-emerald-400">
                           <Check className="h-3.5 w-3.5" />
-                          الصوت في Drive
+                          الصوت: محفوظ
                         </span>
-                      ) : driveSyncState === 'uploading' ? (
+                      ) : audioDriveStatus === 'uploading' ? (
                         <span className="inline-flex items-center gap-1.5 font-semibold text-indigo-600 dark:text-indigo-400">
                           <Loader2 className="h-3.5 w-3.5 animate-spin" />
                           جاري حفظ الصوت… <span className="font-num">{driveProgress}%</span>
@@ -4990,16 +5474,16 @@ export function LectureViewer({
                           className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-indigo-200 bg-indigo-50 px-2 py-0.5 font-bold text-indigo-700 transition hover:bg-indigo-100 dark:border-indigo-800/70 dark:bg-indigo-950/50 dark:text-indigo-300 dark:hover:bg-indigo-900/50"
                         >
                           <Cloud className="h-3 w-3" />
-                          حفظ الصوت في Drive
+                          الصوت: {audioDriveStatus ? FILE_DRIVE_STATUS_LABELS[audioDriveStatus] : 'لسه'} · إعادة المحاولة
                         </button>
                       )}
-                      {hasSlides && !isPptSlides && (!isCloudOnly || Boolean(localSlidesUrl)) && (
-                        lecture?.driveSlidesFileId ? (
+                      {hasSlides && (!isCloudOnly || Boolean(localSlidesUrl)) && (
+                        slidesDriveStatus === 'saved' ? (
                           <span className="inline-flex items-center gap-1 font-semibold text-emerald-700 dark:text-emerald-400">
                             <Check className="h-3.5 w-3.5" />
-                            السلايدات في Drive
+                            السلايدات: محفوظ
                           </span>
-                        ) : driveSlidesSyncState === 'uploading' ? (
+                        ) : slidesDriveStatus === 'uploading' ? (
                           <span className="inline-flex items-center gap-1.5 font-semibold text-indigo-600 dark:text-indigo-400">
                             <Loader2 className="h-3.5 w-3.5 animate-spin" />
                             جاري حفظ السلايدات… <span className="font-num">{driveSlidesProgress}%</span>
@@ -5011,7 +5495,7 @@ export function LectureViewer({
                             className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-indigo-200 bg-indigo-50 px-2 py-0.5 font-bold text-indigo-700 transition hover:bg-indigo-100 dark:border-indigo-800/70 dark:bg-indigo-950/50 dark:text-indigo-300 dark:hover:bg-indigo-900/50"
                           >
                             <FileText className="h-3 w-3" />
-                            حفظ السلايدات في Drive
+                            السلايدات: {slidesDriveStatus ? FILE_DRIVE_STATUS_LABELS[slidesDriveStatus] : 'لسه'} · إعادة المحاولة
                           </button>
                         )
                       )}
@@ -5031,6 +5515,7 @@ export function LectureViewer({
           )}
         </>
       )}
+    </div>
     </div>
 
     {/* Public Share Link & Text Summary Modal */}
@@ -5069,8 +5554,26 @@ export function LectureViewer({
                 رابط لزملائك (بدون تسجيل دخول)
               </div>
               <p className="mb-3 text-[11px] leading-relaxed text-slate-600 dark:text-slate-300">
-                أي زميل معاه الرابط يقدر يفتح الملخص والنظرة العامة والتفريغ والأسئلة للقراءة فقط — من غير ملاحظاتك الشخصية أو ملفات حسابك.
+                أي زميل معاه الرابط يقدر يفتح كل محتوى المحاضرة للقراءة فقط: الملخص، النظرة العامة، التفريغ الصوتي، الأسئلة والبطاقات، النصوص الأصلية للسلايدات،{' '}
+                <span className="font-semibold text-slate-800 dark:text-slate-100">التسجيل الصوتي</span>، و
+                <span className="font-semibold text-slate-800 dark:text-slate-100">السلايدات</span> (والملفات المرفقة إن وجدت).
               </p>
+
+              {isCloudOnly && (
+                <p className="mb-3 rounded-lg border border-amber-200 bg-amber-50/80 px-2.5 py-2 text-[11px] leading-relaxed text-amber-800 dark:border-amber-900/60 dark:bg-amber-950/30 dark:text-amber-300">
+                  تنبيه: هذه المحاضرة مفتوحة من السحابة فقط حاليًا. الملخص والتفريغ والأسئلة ونصوص السلايدات هتكون متاحة في الرابط، بينما تشغيل الصوت أو عرض/تحميل ملف PDF/PPTX يحتاج أن تكون الملفات موجودة على السيرفر.
+                </p>
+              )}
+
+              <label className="mb-3 flex cursor-pointer items-center gap-2 rounded-lg border border-indigo-200/70 bg-white/80 px-2.5 py-2 text-[11px] font-semibold text-slate-700 dark:border-indigo-900/50 dark:bg-slate-900/60 dark:text-slate-200">
+                <input
+                  type="checkbox"
+                  checked={shareIncludeNotes}
+                  onChange={(e) => setShareIncludeNotes(e.target.checked)}
+                  className="h-3.5 w-3.5 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+                />
+                <span>تضمين ملاحظاتي الشخصية في الرابط</span>
+              </label>
 
               {lecture.shareId ? (
                 <div className="space-y-2">
@@ -5097,6 +5600,15 @@ export function LectureViewer({
                     >
                       معاينة
                     </a>
+                    <button
+                      type="button"
+                      disabled={shareBusy}
+                      onClick={handleCreateShareLink}
+                      className="inline-flex min-h-[36px] cursor-pointer items-center justify-center gap-1 rounded-lg border border-indigo-200 bg-white px-3 text-xs font-bold text-indigo-700 hover:bg-indigo-50 disabled:opacity-50 dark:border-indigo-900/60 dark:bg-slate-900 dark:text-indigo-300"
+                    >
+                      {shareBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5" />}
+                      تحديث المحتوى
+                    </button>
                     <button
                       type="button"
                       disabled={shareBusy}

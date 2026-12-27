@@ -378,7 +378,7 @@ export function buildPlainTranscriptionPrompt(
     `(2) Keep ALL Arabic words in Arabic script (Egyptian dialect). ` +
     `(3) STRICTLY NO ARABIC TRANSLITERATION OF ENGLISH WORDS: write EVERY English word, technical/medical/scientific/anatomical/CS/engineering term, drug or disease name, acronym, software/library name, symbol, unit, and English phrase in EXACT English Latin letters — NEVER spell English words in Arabic letters! ` +
     `Examples: write "pregnancy" NOT "البريجنانسي" or "بريجنانسي", "lactation" NOT "اللاكتيشن", "patient" NOT "البيشنت", "teratogenicity" NOT "التيراتوجينيسيتي", "hepatic" NOT "هيباتيك", "renal" NOT "رينال", "fetus" NOT "فيتوس", "placenta" NOT "بلاسنتا", "trimester" NOT "ترايمستر", "antiepileptic" NOT "أنتي إبيليبتيك", "phenytoin" NOT "فينايتوين", "carbamazepine" NOT "كربامازيبين", "valproate" NOT "فالبروات", "gabapentin" NOT "جابابنتين", "GABA" NOT "جابا", "seizure" NOT "سيجر", "epilepsy" NOT "إبيليبسي", "sodium channel" NOT "صوديوم تشانل", "receptor" NOT "ريسبتور", "syndrome" NOT "سيندروم", "inflammation" NOT "إنفلاميشن", "pharmacokinetics" NOT "فارماكوكينتيكس", "mechanism of action" NOT "ميكانيزم أوف أكشن", "side effects" NOT "سايد إفكتس", "dose" NOT "دوز", "protein" NOT "بروتين", "database" NOT "داتابيز", "normalization" NOT "نورماليزيشن", "algorithm" NOT "ألجوريزم", "function" NOT "فانكشن", "API" NOT "إيه بي آي", "CPU" NOT "سي بي يو", "SQL" NOT "إس كيو إل", "error" NOT "إيرور". ` +
-    `When the professor attaches an Arabic prefix like "الـ" or "و" or "في" or "بـ" before ANY English word, keep the English word in Latin letters (e.g., "الـ pregnancy", "الـ lactation", "الـ database", "في الـ normalization", "الـ receptor بتاع", "الـ sodium channel"). NEVER omit, translate, or blank out English words! ` +
+    `When the professor attaches an Arabic prefix like "الـ" or "و" or "في" or "بـ" before ANY English word, keep the English word in Latin letters (e.g., "الـ pregnancy", "الـ lactation", "الـ database", "في الـ normalization", "الـ receptor بتاع", "الـ sodium channel"). Also keep everyday spoken English ordinals, quantifiers, and modifiers in Latin letters — especially right next to another English word (e.g., "الـ first trimester", "الـ second trimester", "و second و third", "more complaints", "higher risk", "mild أو severe symptoms", "early و late stage", "low dose", "high dose"). Keep genuine Arabic equivalents (أول، تاني، أكتر، أقل، لو بمعنى if) in Arabic script. NEVER omit, translate, or blank out English words! ` +
     `(4) Add natural sentence punctuation (. ? ! ؟) between ideas so segments align cleanly. ` +
     `(5) Skip silence, pauses, coughs, static, and room noise completely. Do NOT invent or repeat phrases during silence.` +
     (strictRetry
@@ -3404,8 +3404,8 @@ export function applyReplacementPairs(
       continue;
     }
 
-    const toStartsWithArabicPrefix = /^(?:[وفبلك]?ال|[وف]?لل|[وفبلك]ـ)/.test(to);
-    const fromPrefixMatch = from.match(/^([وفبلك]?الـ?|[وف]?للـ?)/);
+    const toStartsWithArabicPrefix = /^(?:[وفبلك]?ال|[وف]?لل|[وفبلك]ـ|[وفبلك]\s)/.test(to);
+    const fromPrefixMatch = from.match(/^([وفبلك]?الـ?|[وف]?للـ?|[وفبلك]ـ?)/);
     const rawFromPrefix = fromPrefixMatch ? fromPrefixMatch[1] : '';
     const isLikelyLoanwordRoot = (pfx: string, eng: string): boolean => {
       if (!pfx || pfx.endsWith('ـ')) return false;
@@ -3417,21 +3417,43 @@ export function applyReplacementPairs(
       if (pfx === 'لل') return /^l/i.test(eng);
       if (pfx === 'ولل') return /^[wv]/i.test(eng);
       if (pfx === 'فلل') return /^[fv]/i.test(eng);
+      // Single proclitics — avoid stripping genuine starting consonants (e.g. فينايتوين=phenytoin, سكند=second, مور=more).
+      if (pfx === 'و') return /^[wo]/i.test(eng);
+      if (pfx === 'ف') return /^(?:f|v|ph)/i.test(eng);
+      if (pfx === 'ب') return /^[bp]/i.test(eng);
+      if (pfx === 'ك') return /^[ckq]/i.test(eng);
+      if (pfx === 'ل') return /^l/i.test(eng);
       return false;
     };
+    const isSingleProclitic = (pfx: string): boolean => /^[وفبلك]ـ?$/.test(pfx);
+    const formatSingleProclitic = (pfx: string, eng: string): string => {
+      const ch = pfx[0];
+      if (ch === 'و' && !pfx.endsWith('ـ')) return `و ${eng}`;
+      return `${ch}ـ ${eng}`;
+    };
+    // Guard single-letter `fromAttachedPrefix` so short transliterated words never lose their first letter.
     const fromAttachedPrefix =
-      rawFromPrefix && !isLikelyLoanwordRoot(rawFromPrefix, to) ? rawFromPrefix : '';
+      rawFromPrefix &&
+      (rawFromPrefix.length >= 2 || rawFromPrefix.endsWith('ـ') || from.length >= 4) &&
+      !isLikelyLoanwordRoot(rawFromPrefix, to)
+        ? rawFromPrefix
+        : '';
     const fromStartsWithAl = /^الـ?/.test(from) && !isLikelyLoanwordRoot('ال', to);
+    const fromStartsWithProcliticLl = /^([وف])للـ?/.test(from);
+    const fromStartsWithBareLl = /^للـ?/.test(from);
     const wordBefore = '(^|[\\s.,;:!?؟،()\\[\\]"\'«»\\-–—/])';
     const wordAfter = '(?=$|[\\s.,;:!?؟،()\\[\\]"\'«»\\-–—/]|[^\\u0621-\\u064A\\u064B-\\u065F])';
 
-    // Preserve Arabic definite article / compound prefix when `from` included it (e.g. "واللاكتيشن")
-    // and the model emitted only the bare English word (e.g. "lactation").
+    // Preserve Arabic definite article / compound prefix / single proclitic when `from` included it
+    // (e.g. "واللاكتيشن" -> "والـ lactation", "وسكند" -> "و second", "وثرد" -> "و third")
+    // and the model emitted only the bare English word.
     const effectiveTo =
       fromAttachedPrefix && !toStartsWithArabicPrefix
-        ? `${fromAttachedPrefix.endsWith('ـ') ? fromAttachedPrefix : `${fromAttachedPrefix}ـ`} ${to}`
+        ? isSingleProclitic(fromAttachedPrefix)
+          ? formatSingleProclitic(fromAttachedPrefix, to)
+          : `${fromAttachedPrefix.endsWith('ـ') ? fromAttachedPrefix : `${fromAttachedPrefix}ـ`} ${to}`
         : to;
-    const effectiveToHasPrefix = /^(?:[وفبلك]?ال|[وف]?لل|[وفبلك]ـ)/.test(effectiveTo);
+    const effectiveToHasPrefix = /^(?:[وفبلك]?ال|[وف]?لل|[وفبلك]ـ|[وفبلك]\s)/.test(effectiveTo);
 
     const formatWithPrefix = (boundary: string, p: string): string => {
       if (!p) return `${boundary}${effectiveTo}`;
@@ -3439,21 +3461,33 @@ export function applyReplacementPairs(
       if (/^[وف]?للـ?$/.test(p)) {
         const cleanPrefix = p.endsWith('ـ') ? p : `${p}ـ`;
         if (effectiveToHasPrefix) {
-          const strippedTo = effectiveTo.replace(/^(?:الـ\s*|الـ|ال\s+)/, '');
+          const strippedTo = effectiveTo.replace(/^(?:الـ\s*|الـ|ال\s+|للـ\s*|للـ|لل\s+|[وف]للـ\s*|[وف]الـ\s*)/, '');
           return `${boundary}${cleanPrefix} ${strippedTo}`;
         }
         return `${boundary}${cleanPrefix} ${effectiveTo}`;
       }
       // If `effectiveTo` already carries its own Arabic article (e.g. "الـ pregnancy"), keep only proclitic (و/ف/ب/ل/ك).
       if (effectiveToHasPrefix) {
-        if (/^[وفبلك]الـ?$/.test(p)) return `${boundary}${p[0]}${effectiveTo}`;
-        if (p === 'ال' || p === 'الـ') return `${boundary}${effectiveTo}`;
-        return `${boundary}${p}${effectiveTo}`;
+        if (/^[وفبلك]الـ?$/.test(p)) {
+          if (/^ال/.test(effectiveTo)) return `${boundary}${p[0]}${effectiveTo}`;
+          return `${boundary}${p.endsWith('ـ') ? p : `${p}ـ`} ${effectiveTo.replace(/^(?:[وفبلك]?الـ?\s*|[وف]?للـ?\s*|[وف]\s+)/, '')}`;
+        }
+        if (p === 'ال' || p === 'الـ') {
+          if (/^ال/.test(effectiveTo)) return `${boundary}${effectiveTo}`;
+          return `${boundary}الـ ${effectiveTo.replace(/^(?:[وفبلك]\s+|[وفبلك]ـ\s*)/, '')}`;
+        }
+        if (/^[وفبلك]ـ?$/.test(p) && /^ال/.test(effectiveTo)) {
+          return `${boundary}${p[0]}${effectiveTo}`;
+        }
+        return `${boundary}${p[0]} ${effectiveTo.replace(/^(?:[وفبلك]\s+|[وفبلك]ـ\s*)/, '')}`;
       }
       // Attach tatweel + space after definite article / proclitic so Arabic reads naturally.
       if (p.endsWith('ـ')) return `${boundary}${p} ${effectiveTo}`;
       if (p === 'ال' || /^[وفبلك]ال$/.test(p)) {
         return `${boundary}${p}ـ ${effectiveTo}`;
+      }
+      if (isSingleProclitic(p)) {
+        return `${boundary}${formatSingleProclitic(p, effectiveTo)}`;
       }
       return `${boundary}${p}${effectiveTo}`;
     };
@@ -3462,10 +3496,10 @@ export function applyReplacementPairs(
       let hits = 0;
       if (fromStartsWithAl && restPattern) {
         // Handle contracted `لل`/`ولل`/`فلل` when `from` starts with `ال` (e.g. "للكالسيوم" with from="الكالسيوم").
-        const llRe = new RegExp(`${wordBefore}([وف]?لل)(${restPattern})${wordAfter}`, 'g');
+        const llRe = new RegExp(`${wordBefore}([وف]?للـ?\\s*)(${restPattern})${wordAfter}`, 'g');
         text = text.replace(llRe, (_match, boundary: string, arPrefix: string) => {
           hits += 1;
-          return formatWithPrefix(boundary, arPrefix);
+          return formatWithPrefix(boundary, arPrefix.trim());
         });
         // Handle proclitic before `ال...` (e.g. "والبريجنانسي" with from="البريجنانسي").
         const alRe = new RegExp(`${wordBefore}([وفبلك])?(${pattern})${wordAfter}`, 'g');
@@ -3473,6 +3507,33 @@ export function applyReplacementPairs(
           hits += 1;
           return formatWithPrefix(boundary, arPrefix || '');
         });
+        return hits;
+      }
+      // Handle dropped-alif spelling slip when model emits `ولليت`/`فلليت` for `والليت`/`فالليت`
+      // or `لليفل` for `للـ ليفل`.
+      if ((fromStartsWithProcliticLl || fromStartsWithBareLl) && restPattern) {
+        const directRe = new RegExp(`${wordBefore}(${pattern})${wordAfter}`, 'g');
+        text = text.replace(directRe, (_match, boundary: string) => {
+          hits += 1;
+          return formatWithPrefix(boundary, '');
+        });
+        if (hits === 0 && fromStartsWithProcliticLl) {
+          const lead = from[0];
+          const walRe = new RegExp(`${wordBefore}(${lead}ال)(ل${restPattern})${wordAfter}`, 'g');
+          text = text.replace(walRe, (_match, boundary: string, arPrefix: string) => {
+            hits += 1;
+            const bareTo = to.replace(/^(?:[وف]?للـ?\s*|[وفبلك]?الـ?\s*)/, '');
+            return `${boundary}${arPrefix}ـ ${bareTo}`;
+          });
+        }
+        if (hits === 0 && fromStartsWithBareLl) {
+          const spacedLlRe = new RegExp(`${wordBefore}(للـ\\s+)(ل?${restPattern})${wordAfter}`, 'g');
+          text = text.replace(spacedLlRe, (_match, boundary: string) => {
+            hits += 1;
+            const bareTo = to.replace(/^(?:[وف]?للـ?\s*|[وفبلك]?الـ?\s*)/, '');
+            return `${boundary}للـ ${bareTo}`;
+          });
+        }
         return hits;
       }
       // Match cleanly at word boundaries while preserving Arabic proclitics (و/ف/ب/ل/ك)
@@ -3489,7 +3550,13 @@ export function applyReplacementPairs(
       return hits;
     };
 
-    const fromRest = fromStartsWithAl ? from.replace(/^الـ?/, '') : '';
+    const fromRest = fromStartsWithAl
+      ? from.replace(/^الـ?/, '')
+      : fromStartsWithProcliticLl
+        ? from.replace(/^[وف]للـ?/, '')
+        : fromStartsWithBareLl
+          ? from.replace(/^للـ?/, '')
+          : '';
     let hits = runReplace(
       escapeRegExp(from),
       fromRest ? escapeRegExp(fromRest) : undefined
@@ -3614,11 +3681,24 @@ THE "SAY IT OUT LOUD" TEST (apply to EVERY word in EVERY line!):
 - { "from": "الداتابيز", "to": "الـ database" }, { "from": "نورماليزيشن", "to": "normalization" }, { "from": "ألجوريزم", "to": "algorithm" }, { "from": "فانكشن", "to": "function" }, { "from": "كويري", "to": "query" }
 - Acronyms: { "from": "إيه بي آي", "to": "API" }, { "from": "سي بي يو", "to": "CPU" }, { "from": "إس كيو إل", "to": "SQL" }, { "from": "جي إيه بي إيه", "to": "GABA" }, { "from": "سي إن إس", "to": "CNS" }, { "from": "إي إي جي", "to": "EEG" }, { "from": "إم آر آي", "to": "MRI" }.
 - Common class words: { "from": "السلايد", "to": "الـ slide" }, { "from": "التيبل", "to": "الـ table" }, { "from": "السيستم", "to": "الـ system" }, { "from": "البروسيس", "to": "الـ process" }, { "from": "التايب", "to": "الـ type" }, { "from": "الستيب", "to": "الـ step" }, { "from": "الستيدج", "to": "الـ stage" }, { "from": "الفيز", "to": "الـ phase" }, { "from": "السكور", "to": "الـ score" }, { "from": "الرينج", "to": "الـ range" }, { "from": "التست", "to": "الـ test" }, { "from": "الأوبشن", "to": "الـ option" }, { "from": "الريت", "to": "الـ rate" }, { "from": "الفورم", "to": "الـ form" }, { "from": "البوينت", "to": "الـ point" }.
+- EVERYDAY ENGLISH ORDINALS, QUANTIFIERS, COMPARATIVES & MODIFIERS (DO NOT SKIP these common words just because they are NOT medical jargon!):
+  { "from": "الفيرست", "to": "الـ first" }, { "from": "فيرست", "to": "first" }, { "from": "السكند", "to": "الـ second" }, { "from": "وسكند", "to": "و second" }, { "from": "سكند", "to": "second" }, { "from": "الثرد", "to": "الـ third" }, { "from": "وثرد", "to": "و third" }, { "from": "ثرد", "to": "third" }, { "from": "فورث", "to": "fourth" },
+  { "from": "مور", "to": "more" }, { "from": "ليس", "to": "less" }, { "from": "موست", "to": "most" }, { "from": "ليست", "to": "least" }, { "from": "هاي", "to": "high" }, { "from": "هاير", "to": "higher" }, { "from": "لور", "to": "lower" }, { "from": "لو دوز", "to": "low dose" },
+  { "from": "مايلد", "to": "mild" }, { "from": "مودريت", "to": "moderate" }, { "from": "سيفر", "to": "severe" }, { "from": "ميجر", "to": "major" }, { "from": "ماينر", "to": "minor" }, { "from": "كومون", "to": "common" }, { "from": "رير", "to": "rare" },
+  { "from": "نورمال", "to": "normal" }, { "from": "أبنورمال", "to": "abnormal" }, { "from": "الإيرلي", "to": "الـ early" }, { "from": "والليت", "to": "والـ late" }, { "from": "ليت", "to": "late" }, { "from": "سنجل", "to": "single" }, { "from": "دابل", "to": "double" }, { "from": "تربل", "to": "triple" },
+  { "from": "بيج", "to": "big" }, { "from": "سمول", "to": "small" }, { "from": "لارج", "to": "large" }, { "from": "شورت", "to": "short" }, { "from": "لونج", "to": "long" }, { "from": "سيم", "to": "same" }, { "from": "أذر", "to": "other" }, { "from": "نكست", "to": "next" }, { "from": "لاست", "to": "last" }, { "from": "مين", "to": "main" },
+  { "from": "توتال", "to": "total" }, { "from": "بارشال", "to": "partial" }, { "from": "دايركت", "to": "direct" }, { "from": "إندايركت", "to": "indirect" }, { "from": "بوزيتيف", "to": "positive" }, { "from": "نيجاتيف", "to": "negative" },
+  { "from": "برايمري", "to": "primary" }, { "from": "سكندري", "to": "secondary" }, { "from": "تيرشري", "to": "tertiary" }, { "from": "كومبلينتس", "to": "complaints" }, { "from": "سيمبتومز", "to": "symptoms" }, { "from": "ساينز", "to": "signs" }.
+
+ADJACENT-TO-ENGLISH RULE (HIGHEST PRIORITY):
+- Look IMMEDIATELY BEFORE and IMMEDIATELY AFTER EVERY already-Latin English word in the line!
+- Any Arabic-script word sitting right next to an English word that sounds like an English modifier, ordinal, quantifier, comparator, or noun (e.g. "الفيرست trimester", "السكند trimester", "مور complaints", "هاير risk", "مايلد pain", "إيرلي stage", "ليت complication", "كومون cause", "نورمال range") is almost certainly English written in Arabic letters — ALWAYS emit a replacement pair for it!
 
 CRITICAL RULES:
-- "from" MUST be copied verbatim from the input line (exact characters, including attached الـ / والـ / بالـ / للـ when present) AND MUST contain Arabic letters.
+- "from" MUST be copied verbatim from the input line (exact characters, including attached الـ / والـ / بالـ / للـ / و when present) AND MUST contain Arabic letters. Prefer emitting the bare stem (e.g. "سكند" -> "second") when it covers repeated forms, OR include the exact attached Arabic prefix in BOTH "from" and "to" (e.g. "وسكند" -> "و second", "والليت" -> "والـ late", "الفيرست" -> "الـ first").
 - "to" MUST contain English Latin letters AND MUST differ from "from" — NEVER emit no-op pairs (where from === to), NEVER emit pairs for words already in English, and NEVER emit Arabic-to-Arabic spelling changes.
-- Keep genuine Arabic words (الحمل، الدواء، المريض، الجرعة، التهاب، مخ، قلب، كبد، كلى، يعني، علشان، عشان، بتاع، ده، دي، اللي، في، من، على، بيشتغل، مهم، بيجي، بنقول، عندنا، ممكن، لازم، كده، دلوقتي، أول، تاني، لو، أو، بس، مش، كان، بيبقى) untouched — NEVER emit a pair for them!
+- Keep genuine Arabic words (الحمل، الدواء، المريض، الجرعة، التهاب، مخ، قلب، كبد، كلى، يعني، علشان، عشان، بتاع، ده، دي، اللي، في، من، على، بيشتغل، مهم، بيجي، بنقول، عندنا، ممكن، لازم، كده، دلوقتي، أول، تاني، تالت، أكتر، أقل، كمان، لو بمعنى if، أو، بس، مش، كان، بيبقى) untouched — NEVER emit a pair for them!
+- Watch short ambiguous Arabic words: convert "لو" -> "low" ONLY inside an English modifier phrase like "لو دوز" / "لو ريسك" / "لو ليفل" (NEVER when "لو" means "if", as in "لو البيشنت"). Same for "ليس" ("less" vs Arabic negation).
 - Return ONLY lines that have at least one actual Arabic→English replacement pair. If no word in the batch needs changing, return { "corrections": [] }. Respond strictly as JSON matching the schema.`;
 
   let activeBatchIndexes = allBatches.map((_, idx) => idx);
@@ -3636,7 +3716,7 @@ CRITICAL RULES:
     passesRun = pass;
     const isAuditPass = pass > 1;
     const systemPrompt = isAuditPass
-      ? `${baseSystemPrompt}\n\nPASS ${pass} FINAL PHONETIC AUDIT: Read EVERY single remaining Arabic word out loud! Emit { from, to } pairs for ANY everyday or medical English word still hiding in Arabic letters (like البريجنانسي -> الـ pregnancy, اللاكتيشن -> الـ lactation, الكونجينيتال -> الـ congenital, الدوز -> الـ dose).`
+      ? `${baseSystemPrompt}\n\nPASS ${pass} FINAL PHONETIC AUDIT: Read EVERY single remaining Arabic word out loud — especially EVERY word immediately before or after an English Latin word! Catch ANY leftover ordinal/quantifier/comparator/adjective or everyday English word still in Arabic letters (like مور -> more, سكند -> second, وسكند -> و second, ثرد -> third, وثرد -> و third, الفيرست -> الـ first, السكند -> الـ second, والليت -> والـ late, هاير -> higher, مايلد -> mild, سيفر -> severe, البريجنانسي -> الـ pregnancy, اللاكتيشن -> الـ lactation).`
       : baseSystemPrompt;
 
     const passTouchedBatches = new Set<number>();
