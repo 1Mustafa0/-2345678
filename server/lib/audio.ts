@@ -110,16 +110,35 @@ export async function toCleanMp3(input: string, output: string): Promise<void> {
 }
 
 export async function duration(file: string): Promise<number> {
-  const out = await run('ffprobe', [
-    '-v',
-    'error',
-    '-show_entries',
-    'format=duration',
-    '-of',
-    'csv=p=0',
-    file,
-  ]);
-  return parseFloat(out.trim()) || 0;
+  try {
+    const out = await run('ffprobe', [
+      '-v',
+      'error',
+      '-show_entries',
+      'format=duration',
+      '-of',
+      'csv=p=0',
+      file,
+    ]);
+    const parsed = parseFloat(out.trim());
+    if (Number.isFinite(parsed) && parsed > 0) return parsed;
+  } catch {
+    // Fall back to ffmpeg stderr parsing when system ffprobe is absent.
+  }
+  const stderr = await new Promise<string>((resolve) => {
+    const proc = spawn(resolveBin('ffmpeg'), ['-hide_banner', '-i', file], {
+      shell: false,
+    });
+    let err = '';
+    proc.stderr.on('data', (d: Buffer) => {
+      err += d.toString();
+    });
+    proc.on('error', () => resolve(''));
+    proc.on('close', () => resolve(err));
+  });
+  const m = /Duration:\s*(\d+):(\d{2}):(\d{2}(?:\.\d+)?)/.exec(stderr);
+  if (!m) return 0;
+  return Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3]);
 }
 
 export async function detectSilences(

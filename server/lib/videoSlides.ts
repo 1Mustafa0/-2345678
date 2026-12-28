@@ -129,7 +129,28 @@ export async function hasVideoStream(filePath: string): Promise<boolean> {
       ]);
       return checkStreams(out);
     } catch {
-      return false;
+      const stderr = await new Promise<string>((resolve) => {
+        const proc = spawn(resolveBin('ffmpeg'), ['-hide_banner', '-i', filePath], {
+          shell: false,
+        });
+        let err = '';
+        proc.stderr.on('data', (d: Buffer) => {
+          err += d.toString();
+        });
+        proc.on('error', () => resolve(''));
+        proc.on('close', () => resolve(err));
+      });
+      const lines = stderr.split(/\r?\n/);
+      return lines.some((line) => {
+        if (!/Stream\s+#\d+:\d+.*:\s*Video:/i.test(line)) return false;
+        if (/attached\s*pic/i.test(line)) return false;
+        const dim = /\b(\d{2,5})x(\d{2,5})\b/.exec(line);
+        if (dim) {
+          return Number(dim[1]) >= 160 && Number(dim[2]) >= 120;
+        }
+        const codecMatch = /Video:\s*([a-z0-9_]+)/i.exec(line);
+        return Boolean(codecMatch && LIKELY_VIDEO_CODECS.has(codecMatch[1].toLowerCase()));
+      });
     }
   }
 }

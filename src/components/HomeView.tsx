@@ -45,6 +45,7 @@ import {
 } from '../lib/cloudStore';
 import { uploadLectureChunked } from '../lib/chunkUpload';
 import {
+  type DriveLectureStub,
   uploadAndVerifyAudioToDrive,
   uploadAndVerifySlidesToDrive,
 } from '../lib/driveSync';
@@ -55,7 +56,11 @@ import {
   hasDriveAccessToken,
   subscribeDriveTokenChange,
 } from '../lib/firebase';
-import { deleteAudioFromDrive, verifyDriveFileExists } from '../lib/googleDrive';
+import {
+  DriveAuthError,
+  deleteAudioFromDrive,
+  verifyDriveFileExists,
+} from '../lib/googleDrive';
 import { packSlideImagesToPdf } from '../lib/imagesToPdf';
 import {
   deleteLocalAudio,
@@ -235,6 +240,20 @@ export function HomeView({
   const [verifiedDriveMap, setVerifiedDriveMap] = useState<Record<string, boolean>>({});
   const verifiedDriveAttemptedRef = useRef<Set<string>>(new Set());
   const [syncingAllCloud, setSyncingAllCloud] = useState(false);
+  const [syncProgressText, setSyncProgressText] = useState('');
+  const [driveSkipConfirmOpen, setDriveSkipConfirmOpen] = useState(false);
+  const [driveConnectWarnMsg, setDriveConnectWarnMsg] = useState('');
+  const [driveReconnectBusy, setDriveReconnectBusy] = useState(false);
+  const [driveReconnectState, setDriveReconnectState] = useState<{
+    mode: 'upload' | 'sync_all';
+    message: string;
+    lectureId?: string;
+    title?: string;
+    lectureStub?: DriveLectureStub;
+    audioFile?: File | null;
+    slidesFile?: File | null;
+    saveWarnings?: string[];
+  } | null>(null);
 
   useEffect(() => {
     setDriveConnected(hasDriveAccessToken(user?.uid));
@@ -930,23 +949,43 @@ export function HomeView({
     });
   }, [hasBlockingIssue, mediaFile, slidesFile, mediaCheck, pdfCheck, isVideoFileSelected, extractVideoSlides]);
 
-  async function handleSubmit(e: React.FormEvent) {
-    e.preventDefault();
-    setTitleError('');
-
-    if ((!mediaFile && !slidesFile) || submitting || inspectingMedia || inspectingPdf) {
-      if (!mediaFile && !slidesFile) {
-        setIsErr(true);
-        setMsg('ارفع ملف تسجيل (صوت أو فيديو) أو ملف PDF / PowerPoint على الأقل عشان يبدأ الاستخراج.');
+  const unsavedDriveSummary = useMemo(() => {
+    let missingCount = 0;
+    let failedVerifyCount = 0;
+    let unverifiedCount = 0;
+    let affectedLectures = 0;
+    for (const lec of lectures) {
+      let lecMissing = false;
+      if (lec.hasAudio !== false) {
+        if (!lec.driveAudioFileId) {
+          missingCount += 1;
+          lecMissing = true;
+        } else if (verifiedDriveMap[lec.driveAudioFileId] === false) {
+          missingCount += 1;
+          failedVerifyCount += 1;
+          lecMissing = true;
+        } else if (verifiedDriveMap[lec.driveAudioFileId] !== true) {
+          unverifiedCount += 1;
+        }
       }
-      return;
+      if (lec.hasSlides !== false) {
+        if (!lec.driveSlidesFileId) {
+          missingCount += 1;
+          lecMissing = true;
+        } else if (verifiedDriveMap[lec.driveSlidesFileId] === false) {
+          missingCount += 1;
+          failedVerifyCount += 1;
+          lecMissing = true;
+        } else if (verifiedDriveMap[lec.driveSlidesFileId] !== true) {
+          unverifiedCount += 1;
+        }
+      }
+      if (lecMissing) affectedLectures += 1;
     }
-    if (hasBlockingIssue) {
-      setIsErr(true);
-      setMsg(mediaCheck?.error || pdfCheck?.error || 'راجع ملاحظات الملفات قبل الرفع.');
-      return;
-    }
+    return { missingCount, failedVerifyCount, unverifiedCount, affectedLectures };
+  }, [lectures, verifiedDriveMap]);
 
+  async function performLectureUpload(opts?: { skipDrive?: boolean; tokenOverride?: string | null }) {
     setSubmitting(true);
     setIsErr(false);
     setUploadPct(null);
@@ -1003,64 +1042,120 @@ export function HomeView({
         if (!savedSlides) saveWarnings.push('السلايدات ما اتحفظتش على الجهاز (المساحة أو المتصفح)');
       }
 
-      // If Google Drive is connected, also persist & strictly verify BOTH audio and slides in the cloud right away.
-      // If Drive isn't connected yet, never block extraction — user can connect and sync in 1 click anytime.
-      if (user?.uid) {
-        const token = getDriveAccessToken(user.uid);
-        if (token) {
-          const lecTitle = title.trim() || mediaFile?.name || slidesFile?.name || 'محاضرة بدون عنوان';
-          const lectureStub = {
-            id: lectureId,
+      if (user?.uid && !opts?.skipDrive) {
+        const activeToken = opts?.tokenOverride || getDriveAccessToken(user.uid);
+        const lecTitle = title.trim() || mediaFile?.name || slidesFile?.name || 'محاضرة بدون عنوان';
+        const lectureStub: DriveLectureStub = {
+          id: lectureId,
+          title: lecTitle,
+          course: chosenCourse || DEFAULT_COURSE,
+          status: 'processing',
+          slidesSourceType: slidesFile ? slidesType : isVideoFileSelected ? 'video' : undefined,
+          sectionMode: slidesFile || isVideoFileSelected ? 'slides' : 'topics',
+          slideCount: pdfCheck?.slideCount ?? 0,
+          hasAudio: Boolean(mediaFile),
+          hasSlides: Boolean(slidesFile),
+        };
+
+        if (!activeToken) {
+          setDriveConnected(false);
+          setSubmitting(false);
+          setUploadPct(null);
+          setDriveReconnectState({
+            mode: 'upload',
+            message: 'انتهى تصريح Google Drive قبل ما نقدر نحفظ ملفات المحاضرة. أعد الربط لإكمال الحفظ الآن.',
+            lectureId,
             title: lecTitle,
-            course: chosenCourse || DEFAULT_COURSE,
-            status: 'processing' as const,
-            slidesSourceType: slidesFile ? slidesType : isVideoFileSelected ? ('video' as const) : undefined,
-            sectionMode: slidesFile || isVideoFileSelected ? ('slides' as const) : ('topics' as const),
-            slideCount: pdfCheck?.slideCount ?? 0,
-            hasAudio: Boolean(mediaFile),
-            hasSlides: Boolean(slidesFile),
-          };
-          if (mediaFile) {
-            setMsg('جاري حفظ الصوت في السحابة (Google Drive)…');
-            setUploadPct(10);
-            try {
-              const up = await uploadAndVerifyAudioToDrive({
-                uid: user.uid,
+            lectureStub,
+            audioFile: mediaFile,
+            slidesFile,
+            saveWarnings,
+          });
+          return;
+        }
+
+        let audioDone = !mediaFile;
+        let slidesDone = !slidesFile;
+        if (mediaFile) {
+          setMsg('جاري حفظ الصوت في السحابة (Google Drive)…');
+          setUploadPct(10);
+          try {
+            const up = await uploadAndVerifyAudioToDrive({
+              uid: user.uid,
+              lectureId,
+              title: lecTitle,
+              blob: mediaFile,
+              originalName: mediaFile.name,
+              token: activeToken,
+              lectureStub,
+              onProgress: (pct) => setUploadPct(pct),
+            });
+            audioDone = true;
+            verifiedDriveAttemptedRef.current.add(up.fileId);
+            setVerifiedDriveMap((prev) => ({ ...prev, [up.fileId]: true }));
+          } catch (err) {
+            if (err instanceof DriveAuthError) {
+              setDriveConnected(false);
+              setSubmitting(false);
+              setUploadPct(null);
+              setDriveReconnectState({
+                mode: 'upload',
+                message: 'انتهى تصريح Google Drive أثناء رفع الصوت. أعد الربط لإكمال حفظ الصوت والسلايدات.',
                 lectureId,
                 title: lecTitle,
-                blob: mediaFile,
-                originalName: mediaFile.name,
-                token,
                 lectureStub,
-                onProgress: (pct) => setUploadPct(pct),
+                audioFile: mediaFile,
+                slidesFile,
+                saveWarnings,
               });
-              verifiedDriveAttemptedRef.current.add(up.fileId);
-              setVerifiedDriveMap((prev) => ({ ...prev, [up.fileId]: true }));
-            } catch {
-              saveWarnings.push('فشل رفع الصوت لـ Google Drive (اضغط «مزامنة الكل» بعدين)');
+              return;
             }
-          }
-          if (slidesFile) {
-            setMsg('جاري حفظ السلايدات في السحابة (Google Drive)…');
-            setUploadPct(10);
-            try {
-              const up = await uploadAndVerifySlidesToDrive({
-                uid: user.uid,
-                lectureId,
-                title: lecTitle,
-                blob: slidesFile,
-                originalName: slidesFile.name,
-                token,
-                lectureStub,
-                onProgress: (pct) => setUploadPct(pct),
-              });
-              verifiedDriveAttemptedRef.current.add(up.fileId);
-              setVerifiedDriveMap((prev) => ({ ...prev, [up.fileId]: true }));
-            } catch {
-              saveWarnings.push('فشل رفع السلايدات لـ Google Drive (اضغط «مزامنة الكل» بعدين)');
-            }
+            saveWarnings.push(
+              `فشل رفع الصوت لـ Google Drive: ${err instanceof Error ? err.message : 'خطأ غير معروف'}`
+            );
           }
         }
+        if (slidesFile) {
+          setMsg('جاري حفظ السلايدات في السحابة (Google Drive)…');
+          setUploadPct(10);
+          try {
+            const up = await uploadAndVerifySlidesToDrive({
+              uid: user.uid,
+              lectureId,
+              title: lecTitle,
+              blob: slidesFile,
+              originalName: slidesFile.name,
+              token: activeToken,
+              lectureStub,
+              onProgress: (pct) => setUploadPct(pct),
+            });
+            slidesDone = true;
+            verifiedDriveAttemptedRef.current.add(up.fileId);
+            setVerifiedDriveMap((prev) => ({ ...prev, [up.fileId]: true }));
+          } catch (err) {
+            if (err instanceof DriveAuthError) {
+              setDriveConnected(false);
+              setSubmitting(false);
+              setUploadPct(null);
+              setDriveReconnectState({
+                mode: 'upload',
+                message: 'انتهى تصريح Google Drive أثناء رفع السلايدات. أعد الربط لإكمال الحفظ الآن.',
+                lectureId,
+                title: lecTitle,
+                lectureStub,
+                audioFile: audioDone ? null : mediaFile,
+                slidesFile: slidesDone ? null : slidesFile,
+                saveWarnings,
+              });
+              return;
+            }
+            saveWarnings.push(
+              `فشل رفع السلايدات لـ Google Drive: ${err instanceof Error ? err.message : 'خطأ غير معروف'}`
+            );
+          }
+        }
+      } else if (opts?.skipDrive && user?.uid) {
+        saveWarnings.push('تم الرفع بدون حفظ الملفات في Google Drive (لسه مش محفوظة سحابياً)');
       }
 
       if (saveWarnings.length > 0) {
@@ -1076,21 +1171,198 @@ export function HomeView({
     }
   }
 
-  async function handleConnectAndSyncCloud() {
+  async function handleSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    setTitleError('');
+
+    if ((!mediaFile && !slidesFile) || submitting || inspectingMedia || inspectingPdf) {
+      if (!mediaFile && !slidesFile) {
+        setIsErr(true);
+        setMsg('ارفع ملف تسجيل (صوت أو فيديو) أو ملف PDF / PowerPoint على الأقل عشان يبدأ الاستخراج.');
+      }
+      return;
+    }
+    if (hasBlockingIssue) {
+      setIsErr(true);
+      setMsg(mediaCheck?.error || pdfCheck?.error || 'راجع ملاحظات الملفات قبل الرفع.');
+      return;
+    }
+
+    // Request Drive connection directly inside the upload button click gesture if token is empty.
+    if (user?.uid && !getDriveAccessToken(user.uid)) {
+      try {
+        const freshToken = await connectGoogleDrive(user.email);
+        setDriveConnected(hasDriveAccessToken(user.uid));
+        await performLectureUpload({ tokenOverride: freshToken });
+      } catch (err) {
+        const code = (err as { code?: string })?.code || '';
+        const warnText =
+          code === 'auth/popup-blocked'
+            ? 'المتصفح منع نافذة ربط Google Drive — اسمح بالنوافذ المنبثقة وجرب تاني.'
+            : code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request'
+            ? 'تم رفض أو إغلاق نافذة ربط Google Drive.'
+            : err instanceof Error && err.message
+            ? err.message
+            : 'تعذّر ربط Google Drive.';
+        setDriveConnectWarnMsg(warnText);
+        setDriveSkipConfirmOpen(true);
+      }
+      return;
+    }
+
+    await performLectureUpload({ tokenOverride: user?.uid ? getDriveAccessToken(user.uid) : null });
+  }
+
+  async function handleReconnectAndResume() {
+    if (!user?.uid || !driveReconnectState || driveReconnectBusy) return;
+    setDriveReconnectBusy(true);
+    try {
+      const freshToken = await connectGoogleDrive(user.email);
+      setDriveConnected(hasDriveAccessToken(user.uid));
+      const pending = driveReconnectState;
+
+      if (pending.mode === 'sync_all') {
+        setDriveReconnectState(null);
+        setDriveReconnectBusy(false);
+        await handleConnectAndSyncCloud(freshToken);
+        return;
+      }
+
+      if (!pending.lectureId || !pending.lectureStub) {
+        setDriveReconnectState(null);
+        return;
+      }
+
+      const warnings = [...(pending.saveWarnings || [])];
+      let remainingAudio = pending.audioFile || null;
+      let remainingSlides = pending.slidesFile || null;
+
+      if (remainingAudio) {
+        setMsg('جاري إكمال حفظ الصوت في Google Drive…');
+        try {
+          const up = await uploadAndVerifyAudioToDrive({
+            uid: user.uid,
+            lectureId: pending.lectureId,
+            title: pending.title || 'محاضرة بدون عنوان',
+            blob: remainingAudio,
+            originalName: remainingAudio.name,
+            token: freshToken,
+            lectureStub: pending.lectureStub,
+            onProgress: (pct) => setUploadPct(pct),
+          });
+          verifiedDriveAttemptedRef.current.add(up.fileId);
+          setVerifiedDriveMap((prev) => ({ ...prev, [up.fileId]: true }));
+          remainingAudio = null;
+        } catch (err) {
+          if (err instanceof DriveAuthError) {
+            setDriveConnected(false);
+            setDriveReconnectState({
+              ...pending,
+              audioFile: remainingAudio,
+              slidesFile: remainingSlides,
+              message: 'انتهى التصريح مرة تانية أثناء رفع الصوت — أعد الربط لإكمال الحفظ.',
+            });
+            return;
+          }
+          warnings.push(`فشل رفع الصوت: ${err instanceof Error ? err.message : 'خطأ غير معروف'}`);
+          remainingAudio = null;
+        }
+      }
+
+      if (remainingSlides) {
+        setMsg('جاري إكمال حفظ السلايدات في Google Drive…');
+        try {
+          const up = await uploadAndVerifySlidesToDrive({
+            uid: user.uid,
+            lectureId: pending.lectureId,
+            title: pending.title || 'slides',
+            blob: remainingSlides,
+            originalName: remainingSlides.name,
+            token: freshToken,
+            lectureStub: pending.lectureStub,
+            onProgress: (pct) => setUploadPct(pct),
+          });
+          verifiedDriveAttemptedRef.current.add(up.fileId);
+          setVerifiedDriveMap((prev) => ({ ...prev, [up.fileId]: true }));
+          remainingSlides = null;
+        } catch (err) {
+          if (err instanceof DriveAuthError) {
+            setDriveConnected(false);
+            setDriveReconnectState({
+              ...pending,
+              audioFile: null,
+              slidesFile: remainingSlides,
+              message: 'انتهى التصريح مرة تانية أثناء رفع السلايدات — أعد الربط لإكمال الحفظ.',
+            });
+            return;
+          }
+          warnings.push(`فشل رفع السلايدات: ${err instanceof Error ? err.message : 'خطأ غير معروف'}`);
+          remainingSlides = null;
+        }
+      }
+
+      setDriveReconnectState(null);
+      if (warnings.length > 0) {
+        showMoveToast(warnings.join(' · '));
+      } else {
+        showMoveToast('تم حفظ ملفات المحاضرة وتأكيدها في Google Drive');
+      }
+      onOpenLecture(pending.lectureId);
+    } catch (err) {
+      const code = (err as { code?: string })?.code || '';
+      const msgText =
+        code === 'auth/popup-blocked'
+          ? 'المتصفح منع نافذة ربط Google Drive — اسمح بالنوافذ المنبثقة وجرب تاني.'
+          : code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request'
+          ? 'تم إغلاق نافذة الربط قبل إكمال الحفظ — اضغط إعادة الربط للمتابعة.'
+          : err instanceof Error && err.message
+          ? err.message
+          : 'تعذّر إعادة ربط Google Drive.';
+      setDriveReconnectState((cur) => (cur ? { ...cur, message: msgText } : cur));
+    } finally {
+      setDriveReconnectBusy(false);
+      setUploadPct(null);
+    }
+  }
+
+  async function handleConnectAndSyncCloud(tokenOverride?: string) {
     if (!user?.uid || syncingAllCloud) return;
     setSyncingAllCloud(true);
+    setSyncProgressText('');
     setActionError('');
     try {
-      let token = getDriveAccessToken(user.uid);
+      let token = tokenOverride || getDriveAccessToken(user.uid);
       if (!token) {
         token = await connectGoogleDrive(user.email);
         setDriveConnected(hasDriveAccessToken(user.uid));
       }
-      let uploadedCount = 0;
-      let skippedCount = 0;
 
+      const pendingTasks: Array<{ lec: LectureMeta; kind: 'audio' | 'slides' }> = [];
       for (const lec of lectures) {
-        const lectureStub = {
+        if (lec.hasAudio !== false && (!lec.driveAudioFileId || verifiedDriveMap[lec.driveAudioFileId] !== true)) {
+          pendingTasks.push({ lec, kind: 'audio' });
+        }
+        if (
+          lec.hasSlides !== false &&
+          !(lec.status === 'processing' && lec.slidesSourceType === 'video') &&
+          (!lec.driveSlidesFileId || verifiedDriveMap[lec.driveSlidesFileId] !== true)
+        ) {
+          pendingTasks.push({ lec, kind: 'slides' });
+        }
+      }
+
+      let uploadedCount = 0;
+      let verifiedExistingCount = 0;
+      let failedCount = 0;
+      let unavailableCount = 0;
+      const totalTasks = pendingTasks.length;
+      const failureDetails: string[] = [];
+
+      for (let i = 0; i < pendingTasks.length; i += 1) {
+        const { lec, kind } = pendingTasks[i];
+        setSyncProgressText(`جاري مزامنة ${i + 1} من ${totalTasks}…`);
+
+        const lectureStub: DriveLectureStub = {
           id: lec.id,
           title: lec.title || 'محاضرة بدون عنوان',
           course: lec.course || DEFAULT_COURSE,
@@ -1102,8 +1374,32 @@ export function HomeView({
           hasSlides: lec.hasSlides !== false,
         };
 
-        // Sync audio if needed and not verified on Drive
-        if (lec.hasAudio !== false && (!lec.driveAudioFileId || verifiedDriveMap[lec.driveAudioFileId] === false)) {
+        // First verify existing Drive ID if present and not yet confirmed false.
+        const existingId = kind === 'audio' ? lec.driveAudioFileId : lec.driveSlidesFileId;
+        if (existingId && verifiedDriveMap[existingId] !== false) {
+          try {
+            const exists = await verifyDriveFileExists(existingId, user.uid, token, {
+              bypassCache: true,
+            });
+            verifiedDriveAttemptedRef.current.add(existingId);
+            setVerifiedDriveMap((prev) => ({ ...prev, [existingId]: exists }));
+            if (exists) {
+              verifiedExistingCount += 1;
+              continue;
+            }
+          } catch (err) {
+            if (err instanceof DriveAuthError) {
+              setDriveConnected(false);
+              setDriveReconnectState({
+                mode: 'sync_all',
+                message: `انتهى تصريح Google Drive أثناء المزامنة (اتحفظ ${uploadedCount} ملف). أعد الربط لمتابعة باقي الملفات.`,
+              });
+              return;
+            }
+          }
+        }
+
+        if (kind === 'audio') {
           let blob: Blob | null = null;
           let origName = `${lec.title || 'audio'}.mp3`;
           const local = await getLocalAudio(lec.id);
@@ -1121,35 +1417,43 @@ export function HomeView({
               }
             }
           }
-          if (blob) {
-            try {
-              const up = await uploadAndVerifyAudioToDrive({
-                uid: user.uid,
-                lectureId: lec.id,
-                title: lec.title || 'lecture',
-                blob,
-                originalName: origName,
-                token,
-                lectureStub,
-              });
-              verifiedDriveAttemptedRef.current.add(up.fileId);
-              setVerifiedDriveMap((prev) => ({ ...prev, [up.fileId]: true }));
-              setLectures((prev) =>
-                prev.map((item) =>
-                  item.id === lec.id
-                    ? { ...item, driveAudioFileId: up.fileId, driveAudioName: up.fileName }
-                    : item
-                )
-              );
-              uploadedCount += 1;
-            } catch {
-              skippedCount += 1;
-            }
+          if (!blob) {
+            unavailableCount += 1;
+            continue;
           }
-        }
-
-        // Sync slides if needed and not verified on Drive
-        if (lec.hasSlides !== false && (!lec.driveSlidesFileId || verifiedDriveMap[lec.driveSlidesFileId] === false)) {
+          try {
+            const up = await uploadAndVerifyAudioToDrive({
+              uid: user.uid,
+              lectureId: lec.id,
+              title: lec.title || 'lecture',
+              blob,
+              originalName: origName,
+              token,
+              lectureStub,
+            });
+            verifiedDriveAttemptedRef.current.add(up.fileId);
+            setVerifiedDriveMap((prev) => ({ ...prev, [up.fileId]: true }));
+            setLectures((prev) =>
+              prev.map((item) =>
+                item.id === lec.id
+                  ? { ...item, driveAudioFileId: up.fileId, driveAudioName: up.fileName }
+                  : item
+              )
+            );
+            uploadedCount += 1;
+          } catch (err) {
+            if (err instanceof DriveAuthError) {
+              setDriveConnected(false);
+              setDriveReconnectState({
+                mode: 'sync_all',
+                message: `انتهى تصريح Google Drive أثناء رفع صوت «${lec.title || 'محاضرة'}» (اتحفظ ${uploadedCount} ملف). أعد الربط لإكمال باقي الملفات.`,
+              });
+              return;
+            }
+            failedCount += 1;
+            failureDetails.push(`صوت «${lec.title || 'محاضرة'}»`);
+          }
+        } else {
           let blob: Blob | null = null;
           let origName = `${lec.title || 'slides'}.pdf`;
           const local = await getLocalSlides(lec.id);
@@ -1158,8 +1462,11 @@ export function HomeView({
             origName = local.name || origName;
           } else if (serverLectureIdsRef.current.has(lec.id)) {
             const authHdr = await getIdTokenHeader();
-            const isPpt = lec.slidesSourceType === 'pptx' || lec.slidesSourceType === 'ppt';
-            if (!isPpt) {
+            const isRenderedSlides =
+              lec.slidesSourceType === 'pptx' ||
+              lec.slidesSourceType === 'ppt' ||
+              lec.slidesSourceType === 'video';
+            if (!isRenderedSlides) {
               const res = await fetch(`/files/${encodeURIComponent(lec.id)}/slides.pdf`, { headers: authHdr });
               if (res.ok) {
                 const fetched = await res.blob();
@@ -1185,42 +1492,76 @@ export function HomeView({
                   saveLocalSlides(lec.id, blob, origName).catch(() => {});
                 }
               }
+              if (!blob) {
+                const res = await fetch(`/files/${encodeURIComponent(lec.id)}/slides.pdf`, { headers: authHdr });
+                if (res.ok) {
+                  const fetched = await res.blob();
+                  if (fetched.size > 0) {
+                    blob = fetched;
+                    saveLocalSlides(lec.id, fetched, origName).catch(() => {});
+                  }
+                }
+              }
             }
           }
-          if (blob) {
-            try {
-              const up = await uploadAndVerifySlidesToDrive({
-                uid: user.uid,
-                lectureId: lec.id,
-                title: lec.title || 'slides',
-                blob,
-                originalName: origName,
-                token,
-                lectureStub,
+          if (!blob) {
+            unavailableCount += 1;
+            continue;
+          }
+          try {
+            const up = await uploadAndVerifySlidesToDrive({
+              uid: user.uid,
+              lectureId: lec.id,
+              title: lec.title || 'slides',
+              blob,
+              originalName: origName,
+              token,
+              lectureStub,
+            });
+            verifiedDriveAttemptedRef.current.add(up.fileId);
+            setVerifiedDriveMap((prev) => ({ ...prev, [up.fileId]: true }));
+            setLectures((prev) =>
+              prev.map((item) =>
+                item.id === lec.id
+                  ? { ...item, driveSlidesFileId: up.fileId, driveSlidesName: up.fileName }
+                  : item
+              )
+            );
+            uploadedCount += 1;
+          } catch (err) {
+            if (err instanceof DriveAuthError) {
+              setDriveConnected(false);
+              setDriveReconnectState({
+                mode: 'sync_all',
+                message: `انتهى تصريح Google Drive أثناء رفع سلايدات «${lec.title || 'محاضرة'}» (اتحفظ ${uploadedCount} ملف). أعد الربط لإكمال باقي الملفات.`,
               });
-              verifiedDriveAttemptedRef.current.add(up.fileId);
-              setVerifiedDriveMap((prev) => ({ ...prev, [up.fileId]: true }));
-              setLectures((prev) =>
-                prev.map((item) =>
-                  item.id === lec.id
-                    ? { ...item, driveSlidesFileId: up.fileId, driveSlidesName: up.fileName }
-                    : item
-                )
-              );
-              uploadedCount += 1;
-            } catch {
-              skippedCount += 1;
+              return;
             }
+            failedCount += 1;
+            failureDetails.push(`سلايدات «${lec.title || 'محاضرة'}»`);
           }
         }
       }
 
-      if (uploadedCount > 0) {
-        showMoveToast(`تم رفع وتأكيد ${uploadedCount} ${uploadedCount === 1 ? 'ملف' : 'ملفات'} في السحابة`);
-      } else if (skippedCount > 0) {
-        setActionError('بعض الملفات ما قدرتش تترفع للسحابة — جرب تاني بعد شوية.');
-      } else {
-        showMoveToast('تم ربط Google Drive — كل الملفات المتاحة متزامنة');
+      if (uploadedCount > 0 || verifiedExistingCount > 0) {
+        const parts: string[] = [];
+        if (uploadedCount > 0) parts.push(`تم رفع وتأكيد ${uploadedCount} ملف`);
+        if (verifiedExistingCount > 0) parts.push(`تم التحقق من ${verifiedExistingCount} ملف محفوظ`);
+        showMoveToast(parts.join(' · '));
+      }
+      if (failedCount > 0 || unavailableCount > 0) {
+        const errParts: string[] = [];
+        if (failedCount > 0) {
+          errParts.push(
+            `فشل رفع ${failedCount} ملف (${failureDetails.slice(0, 3).join('، ')}${failureDetails.length > 3 ? '…' : ''})`
+          );
+        }
+        if (unavailableCount > 0) {
+          errParts.push(`${unavailableCount} ملف غير متاح على الجهاز أو السيرفر لإعادة رفعه`);
+        }
+        setActionError(errParts.join(' · '));
+      } else if (uploadedCount === 0 && verifiedExistingCount === 0) {
+        showMoveToast('كل الملفات محفوظة ومؤكدة في Google Drive');
       }
     } catch (err) {
       const code = (err as { code?: string })?.code || '';
@@ -1231,6 +1572,7 @@ export function HomeView({
       }
     } finally {
       setSyncingAllCloud(false);
+      setSyncProgressText('');
     }
   }
 
@@ -2524,26 +2866,52 @@ export function HomeView({
 
           {user?.uid && !isGlobalSearchActive && (
             <div
-              className={`mb-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3 py-2 text-xs ${
-                driveConnected
+              className={`mb-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3 py-2.5 text-xs ${
+                unsavedDriveSummary.missingCount > 0
+                  ? 'border-amber-300 bg-amber-50/90 text-amber-950 dark:border-amber-700/70 dark:bg-amber-950/35 dark:text-amber-100'
+                  : driveConnected
                   ? 'border-emerald-200 bg-emerald-50/70 text-emerald-900 dark:border-emerald-800/60 dark:bg-emerald-950/30 dark:text-emerald-200'
                   : 'border-indigo-200 bg-indigo-50/70 text-indigo-900 dark:border-indigo-800/60 dark:bg-indigo-950/30 dark:text-indigo-200'
               }`}
             >
-              <div className="flex items-center gap-2">
-                <Cloud className="h-4 w-4 shrink-0" />
-                <span className="font-semibold">
-                  {driveConnected
-                    ? 'التخزين السحابي مفعّل (Google Drive) — الملفات الجديدة بتتحفظ تلقائياً.'
-                    : 'اربط Google Drive لتخزين الصوت والسلايدات سحابياً وفتحها من أي جهاز.'}
+              <div className="flex min-w-0 items-center gap-2">
+                {unsavedDriveSummary.missingCount > 0 ? (
+                  <AlertTriangle className="h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+                ) : (
+                  <Cloud className="h-4 w-4 shrink-0" />
+                )}
+                <span className="font-semibold leading-relaxed">
+                  {unsavedDriveSummary.missingCount > 0 ? (
+                    <>
+                      عندك <span className="font-num font-bold">{unsavedDriveSummary.missingCount}</span>{' '}
+                      {unsavedDriveSummary.missingCount === 1 ? 'ملف' : 'ملفات'} (في{' '}
+                      <span className="font-num font-bold">{unsavedDriveSummary.affectedLectures}</span>{' '}
+                      {unsavedDriveSummary.affectedLectures === 1 ? 'محاضرة' : 'محاضرات'}) لسه ما اتحفظتش في Google Drive
+                      {unsavedDriveSummary.failedVerifyCount > 0
+                        ? ` — منها ${unsavedDriveSummary.failedVerifyCount} مفقود من Drive`
+                        : ''}
+                      .
+                    </>
+                  ) : !driveConnected && unsavedDriveSummary.unverifiedCount > 0 ? (
+                    <>
+                      Google Drive غير مربوط حالياً — عندك{' '}
+                      <span className="font-num font-bold">{unsavedDriveSummary.unverifiedCount}</span> ملف بانتظار التحقق عند إعادة الربط.
+                    </>
+                  ) : driveConnected ? (
+                    'كل ملفاتك محفوظة ومؤكدة في Google Drive.'
+                  ) : (
+                    'اربط Google Drive لتخزين الصوت والسلايدات سحابياً وفتحها من أي جهاز.'
+                  )}
                 </span>
               </div>
               <button
                 type="button"
                 disabled={syncingAllCloud}
-                onClick={handleConnectAndSyncCloud}
-                className={`inline-flex cursor-pointer items-center gap-1.5 rounded-lg px-3 py-1 text-[11px] font-bold text-white transition disabled:opacity-60 ${
-                  driveConnected
+                onClick={() => handleConnectAndSyncCloud()}
+                className={`inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-lg px-3 py-1.5 text-[11px] font-bold text-white transition disabled:opacity-60 ${
+                  unsavedDriveSummary.missingCount > 0
+                    ? 'bg-amber-600 hover:bg-amber-700'
+                    : driveConnected
                     ? 'bg-emerald-600 hover:bg-emerald-700'
                     : 'bg-indigo-600 hover:bg-indigo-700'
                 }`}
@@ -2555,10 +2923,12 @@ export function HomeView({
                 )}
                 <span>
                   {syncingAllCloud
-                    ? 'جاري المزامنة…'
+                    ? syncProgressText || 'جاري المزامنة…'
+                    : unsavedDriveSummary.missingCount > 0
+                    ? 'مزامنة الكل'
                     : driveConnected
-                    ? 'مزامنة الكل للسحابة'
-                    : 'تفعيل التخزين السحابي'}
+                    ? 'مزامنة الكل'
+                    : 'ربط ومزامنة الكل'}
                 </span>
               </button>
             </div>
@@ -2948,37 +3318,57 @@ export function HomeView({
                                   lec.driveAudioFileId && verifiedDriveMap[lec.driveAudioFileId] === true ? (
                                     <span className="inline-flex items-center gap-1 rounded-md bg-emerald-50 px-2 py-0.5 font-semibold text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300">
                                       <Cloud className="h-3 w-3" />
-                                      الصوت: سحابي
+                                      الصوت: محفوظ
+                                    </span>
+                                  ) : lec.driveAudioFileId && verifiedDriveMap[lec.driveAudioFileId] === false ? (
+                                    <span className="inline-flex items-center gap-1 rounded-md bg-rose-50 px-2 py-0.5 font-semibold text-rose-700 dark:bg-rose-950/40 dark:text-rose-300">
+                                      <AlertCircle className="h-3 w-3" />
+                                      الصوت: فشل
                                     </span>
                                   ) : hasLocalAudio ? (
                                     <span className="inline-flex items-center gap-1 rounded-md bg-sky-50 px-2 py-0.5 font-semibold text-sky-700 dark:bg-sky-950/40 dark:text-sky-300">
                                       <FileAudio className="h-3 w-3" />
-                                      الصوت: محلي
+                                      الصوت: لسه (محلي)
                                     </span>
                                   ) : lec.driveAudioFileId ? (
                                     <span className="inline-flex items-center gap-1 rounded-md bg-amber-50 px-2 py-0.5 font-semibold text-amber-800 dark:bg-amber-950/40 dark:text-amber-300">
                                       <Cloud className="h-3 w-3" />
                                       الصوت: بانتظار التحقق
                                     </span>
-                                  ) : null
+                                  ) : (
+                                    <span className="inline-flex items-center gap-1 rounded-md bg-amber-50 px-2 py-0.5 font-semibold text-amber-800 dark:bg-amber-950/40 dark:text-amber-300">
+                                      <AlertTriangle className="h-3 w-3" />
+                                      الصوت: لسه
+                                    </span>
+                                  )
                                 )}
                                 {lec.hasSlides !== false && (
                                   lec.driveSlidesFileId && verifiedDriveMap[lec.driveSlidesFileId] === true ? (
                                     <span className="inline-flex items-center gap-1 rounded-md bg-emerald-50 px-2 py-0.5 font-semibold text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300">
                                       <Cloud className="h-3 w-3" />
-                                      السلايدات: سحابية
+                                      السلايدات: محفوظ
+                                    </span>
+                                  ) : lec.driveSlidesFileId && verifiedDriveMap[lec.driveSlidesFileId] === false ? (
+                                    <span className="inline-flex items-center gap-1 rounded-md bg-rose-50 px-2 py-0.5 font-semibold text-rose-700 dark:bg-rose-950/40 dark:text-rose-300">
+                                      <AlertCircle className="h-3 w-3" />
+                                      السلايدات: فشل
                                     </span>
                                   ) : hasLocalSlides ? (
                                     <span className="inline-flex items-center gap-1 rounded-md bg-sky-50 px-2 py-0.5 font-semibold text-sky-700 dark:bg-sky-950/40 dark:text-sky-300">
                                       <FileText className="h-3 w-3" />
-                                      السلايدات: محلية
+                                      السلايدات: لسه (محلي)
                                     </span>
                                   ) : lec.driveSlidesFileId ? (
                                     <span className="inline-flex items-center gap-1 rounded-md bg-amber-50 px-2 py-0.5 font-semibold text-amber-800 dark:bg-amber-950/40 dark:text-amber-300">
                                       <Cloud className="h-3 w-3" />
                                       السلايدات: بانتظار التحقق
                                     </span>
-                                  ) : null
+                                  ) : (
+                                    <span className="inline-flex items-center gap-1 rounded-md bg-amber-50 px-2 py-0.5 font-semibold text-amber-800 dark:bg-amber-950/40 dark:text-amber-300">
+                                      <AlertTriangle className="h-3 w-3" />
+                                      السلايدات: لسه
+                                    </span>
+                                  )
                                 )}
                               </span>
                             )}
@@ -3159,6 +3549,140 @@ export function HomeView({
                   <Loader2 className="h-3.5 w-3.5 animate-spin" />
                 )}
                 تأكيد الحذف
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Warning modal when user refuses/fails Drive connect right before uploading */}
+      {driveSkipConfirmOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/55 p-4 backdrop-blur-xs"
+          role="dialog"
+          aria-modal="true"
+          onClick={() => setDriveSkipConfirmOpen(false)}
+        >
+          <div
+            className="w-full max-w-md rounded-2xl border border-amber-200 bg-white p-5 shadow-2xl dark:border-amber-800/70 dark:bg-slate-900"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start gap-3">
+              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-amber-100 text-amber-700 dark:bg-amber-950/60 dark:text-amber-300">
+                <AlertTriangle className="h-5 w-5" />
+              </div>
+              <div className="min-w-0">
+                <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">
+                  Google Drive مش مربوط — الملفات مش هتتحفظ
+                </h3>
+                <p className="mt-1.5 text-xs leading-relaxed text-slate-600 dark:text-slate-300">
+                  لو كمّلت الرفع من غير ربط Google Drive، الملفات الأصلية (الصوت والسلايدات) <strong>مش هتتحفظ في حسابك على Drive</strong>، وممكن تضيع بعد إعادة تشغيل السيرفر أو لو فتحت من جهاز تاني.
+                </p>
+                {driveConnectWarnMsg && (
+                  <p className="mt-2 rounded-lg bg-amber-50 px-2.5 py-1.5 text-[11px] font-semibold text-amber-800 dark:bg-amber-950/40 dark:text-amber-300">
+                    {driveConnectWarnMsg}
+                  </p>
+                )}
+              </div>
+            </div>
+            <div className="mt-5 flex flex-wrap items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setDriveSkipConfirmOpen(false)}
+                className="cursor-pointer rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-bold text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+              >
+                إلغاء
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setDriveSkipConfirmOpen(false);
+                  void performLectureUpload({ skipDrive: true });
+                }}
+                className="cursor-pointer rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-2 text-xs font-bold text-amber-900 hover:bg-amber-100 dark:border-amber-700/70 dark:bg-amber-950/40 dark:text-amber-200"
+              >
+                كمّل بدون حفظ في Drive
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  if (!user?.uid) return;
+                  try {
+                    const freshToken = await connectGoogleDrive(user.email);
+                    setDriveConnected(hasDriveAccessToken(user.uid));
+                    setDriveSkipConfirmOpen(false);
+                    await performLectureUpload({ tokenOverride: freshToken });
+                  } catch (err) {
+                    const code = (err as { code?: string })?.code || '';
+                    setDriveConnectWarnMsg(
+                      code === 'auth/popup-blocked'
+                        ? 'المتصفح منع نافذة ربط Google Drive — اسمح بالنوافذ المنبثقة وجرب تاني.'
+                        : err instanceof Error && err.message
+                        ? err.message
+                        : 'لم يكتمل ربط Google Drive.'
+                    );
+                  }
+                }}
+                className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl bg-indigo-600 px-4 py-2 text-xs font-bold text-white hover:bg-indigo-700"
+              >
+                <Cloud className="h-3.5 w-3.5" />
+                ربط Drive والرفع
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Reconnect-and-resume modal when Drive token expires mid-upload or mid-sync */}
+      {driveReconnectState && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/55 p-4 backdrop-blur-xs"
+          role="dialog"
+          aria-modal="true"
+        >
+          <div className="w-full max-w-md rounded-2xl border border-rose-200 bg-white p-5 shadow-2xl dark:border-rose-800/70 dark:bg-slate-900">
+            <div className="flex items-start gap-3">
+              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-rose-100 text-rose-700 dark:bg-rose-950/60 dark:text-rose-300">
+                <AlertCircle className="h-5 w-5" />
+              </div>
+              <div className="min-w-0">
+                <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">
+                  انتهى تصريح Google Drive
+                </h3>
+                <p className="mt-1.5 text-xs leading-relaxed text-slate-600 dark:text-slate-300">
+                  {driveReconnectState.message}
+                </p>
+              </div>
+            </div>
+            <div className="mt-5 flex flex-wrap items-center justify-end gap-2">
+              <button
+                type="button"
+                disabled={driveReconnectBusy}
+                onClick={() => {
+                  const targetLectureId = driveReconnectState.lectureId;
+                  const mode = driveReconnectState.mode;
+                  setDriveReconnectState(null);
+                  if (mode === 'upload' && targetLectureId) {
+                    showMoveToast('الملفات لسه ما اتحفظتش في Drive — تقدر تحفظها من زرار «مزامنة الكل».');
+                    onOpenLecture(targetLectureId);
+                  }
+                }}
+                className="cursor-pointer rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-bold text-slate-700 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+              >
+                {driveReconnectState.mode === 'upload' ? 'افتح المحاضرة (لسه مش محفوظة)' : 'لاحقاً'}
+              </button>
+              <button
+                type="button"
+                disabled={driveReconnectBusy}
+                onClick={handleReconnectAndResume}
+                className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl bg-indigo-600 px-4 py-2 text-xs font-bold text-white hover:bg-indigo-700 disabled:opacity-50"
+              >
+                {driveReconnectBusy ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <RefreshCw className="h-3.5 w-3.5" />
+                )}
+                إعادة الربط وإكمال الحفظ
               </button>
             </div>
           </div>

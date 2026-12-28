@@ -267,6 +267,8 @@ export function LectureViewer({
   const attachSlidesInputRef = useRef<HTMLInputElement | null>(null);
   const [verifiedDriveMap, setVerifiedDriveMap] = useState<Record<string, boolean>>({});
   const verifiedDriveCheckedRef = useRef<Set<string>>(new Set());
+  const [driveAuthExpiredKind, setDriveAuthExpiredKind] = useState<'audio' | 'slides' | 'both' | null>(null);
+  const [driveReconnectBusy, setDriveReconnectBusy] = useState(false);
 
   const [cloudSyncState, setCloudSyncState] = useState<'idle' | 'syncing' | 'synced' | 'error'>('idle');
   const [cloudSyncError, setCloudSyncError] = useState<string>('');
@@ -655,12 +657,12 @@ export function LectureViewer({
   }, [lecture?.id, lecture?.status, hasAudio, hasServerAudioFile, audioError]);
 
   const handleSaveToDrive = useCallback(
-    async (opts?: { silent?: boolean; blobOverride?: Blob }) => {
+    async (opts?: { silent?: boolean; blobOverride?: Blob; tokenOverride?: string }) => {
       if (!lecture || !user?.uid || !hasAudio) return;
       if (driveSyncState !== 'idle') return;
       setDriveError('');
       try {
-        let token = getDriveAccessToken(user.uid);
+        let token = opts?.tokenOverride || getDriveAccessToken(user.uid);
         if (!token) {
           if (opts?.silent) return;
           token = await connectGoogleDrive(user.email);
@@ -727,18 +729,21 @@ export function LectureViewer({
               }
             : prev
         );
+        setDriveAuthExpiredKind((cur) => (cur === 'both' ? 'slides' : cur === 'audio' ? null : cur));
         if (!opts?.silent) {
           flashToast('تم حفظ الصوت في Google Drive والتأكد منه في Firestore');
         }
       } catch (err) {
         const code = (err as { code?: string })?.code || '';
-        if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
-          // User dismissed popup cleanly
+        if (err instanceof DriveAuthError) {
+          setDriveConnected(false);
+          setDriveAuthExpiredKind((cur) => (cur === 'slides' || cur === 'both' ? 'both' : 'audio'));
+          setDriveError('انتهى تصريح Google Drive أثناء رفع الصوت — اضغط إعادة الربط لإكمال الحفظ.');
+        } else if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+          setDriveError('تم إلغاء نافذة ربط Google Drive — الصوت لسه ما اتحفظش.');
         } else if (code === 'auth/popup-blocked') {
-          if (!opts?.silent) {
-            setDriveError('المتصفح منع نافذة Google Drive — اسمح بالنوافذ المنبثقة وجرب تاني.');
-          }
-        } else if (!opts?.silent || !(err instanceof DriveAuthError)) {
+          setDriveError('المتصفح منع نافذة Google Drive — اسمح بالنوافذ المنبثقة وجرب تاني.');
+        } else {
           setDriveError(
             err instanceof Error ? err.message : 'تعذّر حفظ الصوت في Google Drive.'
           );
@@ -948,12 +953,12 @@ export function LectureViewer({
   }, [lecture?.id, lecture?.status, hasSlides, isCloudOnly]);
 
   const handleSaveSlidesToDrive = useCallback(
-    async (opts?: { silent?: boolean; blobOverride?: Blob }) => {
+    async (opts?: { silent?: boolean; blobOverride?: Blob; tokenOverride?: string }) => {
       if (!lecture || !user?.uid || !hasSlides) return;
       if (driveSlidesSyncState !== 'idle') return;
       setDriveSlidesError('');
       try {
-        let token = getDriveAccessToken(user.uid);
+        let token = opts?.tokenOverride || getDriveAccessToken(user.uid);
         if (!token) {
           if (opts?.silent) return;
           token = await connectGoogleDrive(user.email);
@@ -1029,18 +1034,21 @@ export function LectureViewer({
               }
             : prev
         );
+        setDriveAuthExpiredKind((cur) => (cur === 'both' ? 'audio' : cur === 'slides' ? null : cur));
         if (!opts?.silent) {
           flashToast('تم حفظ صور السلايدات في Google Drive والتأكد منها في Firestore');
         }
       } catch (err) {
         const code = (err as { code?: string })?.code || '';
-        if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
-          // User dismissed popup
+        if (err instanceof DriveAuthError) {
+          setDriveConnected(false);
+          setDriveAuthExpiredKind((cur) => (cur === 'audio' || cur === 'both' ? 'both' : 'slides'));
+          setDriveSlidesError('انتهى تصريح Google Drive أثناء رفع السلايدات — اضغط إعادة الربط لإكمال الحفظ.');
+        } else if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+          setDriveSlidesError('تم إلغاء نافذة ربط Google Drive — السلايدات لسه ما اتحفظتش.');
         } else if (code === 'auth/popup-blocked') {
-          if (!opts?.silent) {
-            setDriveSlidesError('المتصفح منع نافذة Google Drive — اسمح بالنوافذ المنبثقة وجرب تاني.');
-          }
-        } else if (!opts?.silent || !(err instanceof DriveAuthError)) {
+          setDriveSlidesError('المتصفح منع نافذة Google Drive — اسمح بالنوافذ المنبثقة وجرب تاني.');
+        } else {
           setDriveSlidesError(
             err instanceof Error ? err.message : 'تعذّر حفظ السلايدات في Google Drive.'
           );
@@ -1157,8 +1165,7 @@ export function LectureViewer({
     [lecture, user?.uid, flashToast, handleSaveSlidesToDrive]
   );
 
-  // Automatically back up PDF slides (or packed PPTX slide images) to Google Drive (verified with Drive + Firestore read-back)
-  // whenever Drive is connected. Local IndexedDB cache remains active alongside cloud storage.
+  // Automatically back up PDF slides, PPTX slides, AND extracted video slides right after processing finishes.
   useEffect(() => {
     if (!lecture || lecture.status !== 'done' || !hasSlides || !user?.uid) return;
     if (!driveConnected || lecture.driveSlidesFileId) return;
@@ -1168,9 +1175,10 @@ export function LectureViewer({
     if (driveSlidesAutoUploadAttemptedRef.current === lecture.id) return;
     if (driveSlidesSyncState !== 'idle') return;
     driveSlidesAutoUploadAttemptedRef.current = lecture.id;
+    const delayMs = isVideoSlides ? 400 : 1200;
     const timer = window.setTimeout(() => {
       handleSaveSlidesToDrive({ silent: true }).catch(() => {});
-    }, 2400);
+    }, delayMs);
     return () => window.clearTimeout(timer);
   }, [
     lecture?.id,
@@ -1178,6 +1186,7 @@ export function LectureViewer({
     lecture?.driveSlidesFileId,
     hasSlides,
     isPptSlides,
+    isVideoSlides,
     isCloudOnly,
     localSlidesUrl,
     serverRenderedSlideAssets.length,
@@ -3513,6 +3522,101 @@ export function LectureViewer({
               )}
             </div>
           )}
+
+          {user?.uid &&
+            lecture.status === 'done' &&
+            (driveAuthExpiredKind ||
+              (isVideoSlides &&
+                hasSlides &&
+                !lecture.driveSlidesFileId &&
+                !isCloudOnly &&
+                serverRenderedSlideAssets.length > 0 &&
+                (!driveConnected || Boolean(driveSlidesError)))) && (
+              <div className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-300 bg-amber-50/90 px-4 py-3 text-xs text-amber-950 dark:border-amber-700/70 dark:bg-amber-950/35 dark:text-amber-100">
+                <div className="flex min-w-0 items-start gap-2">
+                  <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+                  <div className="leading-relaxed">
+                    {driveAuthExpiredKind ? (
+                      <>
+                        <strong>انتهى تصريح Google Drive</strong> — أعد الربط لإكمال حفظ{' '}
+                        {driveAuthExpiredKind === 'both'
+                          ? 'الصوت والسلايدات'
+                          : driveAuthExpiredKind === 'audio'
+                          ? 'التسجيل الصوتي'
+                          : isVideoSlides
+                          ? 'سلايدات الفيديو'
+                          : 'السلايدات'}
+                        .
+                      </>
+                    ) : (
+                      <>
+                        <strong>سلايدات الفيديو جاهزة</strong> ({serverRenderedSlideAssets.length} سلايد) ولسه ما اتحفظتش في Google Drive.
+                      </>
+                    )}
+                    {(driveError || driveSlidesError) && (
+                      <span className="mt-0.5 block font-semibold text-rose-700 dark:text-rose-300">
+                        {driveError || driveSlidesError}
+                      </span>
+                    )}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  disabled={driveReconnectBusy || driveSyncState !== 'idle' || driveSlidesSyncState !== 'idle'}
+                  onClick={async () => {
+                    if (!user?.uid) return;
+                    setDriveReconnectBusy(true);
+                    try {
+                      const token = await connectGoogleDrive(user.email);
+                      setDriveConnected(hasDriveAccessToken(user.uid));
+                      const needAudio =
+                        hasAudio &&
+                        !lecture.driveAudioFileId &&
+                        (driveAuthExpiredKind === 'audio' || driveAuthExpiredKind === 'both');
+                      const needSlides =
+                        hasSlides &&
+                        !lecture.driveSlidesFileId &&
+                        (driveAuthExpiredKind === 'slides' ||
+                          driveAuthExpiredKind === 'both' ||
+                          isVideoSlides);
+                      if (needAudio) {
+                        await handleSaveToDrive({ tokenOverride: token });
+                      }
+                      if (needSlides) {
+                        await handleSaveSlidesToDrive({ tokenOverride: token });
+                      }
+                    } catch (err) {
+                      const code = (err as { code?: string })?.code || '';
+                      setDriveSlidesError(
+                        code === 'auth/popup-blocked'
+                          ? 'المتصفح منع نافذة ربط Google Drive — اسمح بالنوافذ المنبثقة وجرب تاني.'
+                          : code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request'
+                          ? 'تم إغلاق نافذة الربط قبل إكمال الحفظ.'
+                          : err instanceof Error && err.message
+                          ? err.message
+                          : 'تعذّر إعادة ربط Google Drive.'
+                      );
+                    } finally {
+                      setDriveReconnectBusy(false);
+                    }
+                  }}
+                  className="inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-lg bg-amber-600 px-3.5 py-2 text-xs font-bold text-white transition hover:bg-amber-700 disabled:opacity-50"
+                >
+                  {driveReconnectBusy || driveSyncState === 'uploading' || driveSlidesSyncState === 'uploading' ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Cloud className="h-3.5 w-3.5" />
+                  )}
+                  <span>
+                    {driveAuthExpiredKind
+                      ? 'إعادة الربط وإكمال الحفظ'
+                      : driveSlidesError && driveConnected
+                      ? 'إعادة محاولة حفظ السلايدات'
+                      : 'ربط Drive وحفظ السلايدات الآن'}
+                  </span>
+                </button>
+              </div>
+            )}
 
           {hasSlides && !isPptSlides && !isCloudOnly && pdfLoadError && !pdfDoc && (
             <div className="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-200 bg-amber-50/80 px-4 py-3 text-xs text-amber-900 dark:border-amber-800/60 dark:bg-amber-950/30 dark:text-amber-200">

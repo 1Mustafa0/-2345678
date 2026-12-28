@@ -1,7 +1,6 @@
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import ffmpegStatic from 'ffmpeg-static';
-import ffprobeStatic from 'ffprobe-static';
 
 let cachedFfmpegPath: string | null = null;
 let cachedFfprobePath: string | null = null;
@@ -77,16 +76,6 @@ export function getFfprobePath(): string {
   if (isRunnableCommand('ffprobe')) {
     cachedFfprobePath = 'ffprobe';
     return cachedFfprobePath;
-  }
-
-  const staticPath =
-    ffprobeStatic && typeof ffprobeStatic.path === 'string' ? ffprobeStatic.path : '';
-  if (staticPath) {
-    const bundled = ensureExecutable(staticPath);
-    if (bundled) {
-      cachedFfprobePath = bundled;
-      return bundled;
-    }
   }
 
   return 'ffprobe';
