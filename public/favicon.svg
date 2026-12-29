@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-label="ملخص المحاضرات">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#4f46e5" />
+      <stop offset="58%" stop-color="#4338ca" />
+      <stop offset="100%" stop-color="#312e81" />
+    </linearGradient>
+    <linearGradient id="sheet" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#ffffff" />
+      <stop offset="100%" stop-color="#e0e7ff" />
+    </linearGradient>
+  </defs>
+
+  <rect width="128" height="128" rx="28" fill="url(#bg)" />
+
+  <!-- Subtle back stacked slides -->
+  <rect x="30" y="22" width="68" height="14" rx="7" fill="#a5b4fc" opacity="0.55" />
+  <rect x="24" y="30" width="80" height="16" rx="8" fill="#c7d2fe" opacity="0.8" />
+  <rect x="30" y="92" width="68" height="14" rx="7" fill="#a5b4fc" opacity="0.45" />
+
+  <!-- Main crisp slide card -->
+  <rect x="18" y="38" width="92" height="58" rx="14" fill="url(#sheet)" />
+
+  <!-- Subtle slide header lines -->
+  <rect x="32" y="48" width="32" height="5" rx="2.5" fill="#c7d2fe" />
+  <rect x="70" y="48" width="26" height="5" rx="2.5" fill="#e0e7ff" />
+
+  <!-- Bold audio transcription waveform ribbon -->
+  <path
+    d="M14 70 L28 70 C33 70 34 60 39 60 C44 60 45 81 51 81 C57 81 59 52 65 52 C71 52 73 82 79 82 C85 82 87 63 92 63 C97 63 98 70 103 70 L114 70"
+    fill="none"
+    stroke="#3730a3"
+    stroke-width="11"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+  <path
+    d="M14 70 L28 70 C33 70 34 60 39 60 C44 60 45 81 51 81 C57 81 59 52 65 52 C71 52 73 82 79 82 C85 82 87 63 92 63 C97 63 98 70 103 70 L114 70"
+    fill="none"
+    stroke="#ffffff"
+    stroke-width="5.5"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+
+  <!-- Crisp sky-blue accent dot -->
+  <circle cx="88" cy="69" r="6" fill="#38bdf8" stroke="#312e81" stroke-width="2.5" />
+</svg>

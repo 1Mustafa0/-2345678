@@ -7,10 +7,15 @@ import type { LectureLanguage } from '../../src/types/lecture.ts';
 export const DEFAULT_UPLOAD_CHUNK_SIZE = 8 * 1024 * 1024; // 8 MB (safe under 32 MB proxy/Cloud Run limit)
 export const MAX_MEDIA_UPLOAD_BYTES = 1500 * 1024 * 1024; // 1.5 GB
 export const MAX_SLIDES_UPLOAD_BYTES = 1000 * 1024 * 1024; // 1 GB
-export const MAX_SESSION_AGE_MS = 2 * 60 * 60 * 1000; // 2 hours
+export const MAX_SESSION_AGE_MS = 30 * 60 * 1000; // 30 minutes
 export const MAX_SESSIONS_PER_USER = 5;
 
 const UPLOAD_ID_RE = /^[a-f0-9]{16}$/;
+const LECTURE_ID_RE = /^[a-f0-9]{12}$/;
+
+export function isValidLectureId(id: string): boolean {
+  return LECTURE_ID_RE.test(id);
+}
 
 export interface UploadFileSpec {
   name: string;
@@ -31,6 +36,8 @@ export interface UploadSession {
   language: LectureLanguage;
   slideTexts: string[];
   extractVideoSlides?: boolean;
+  lectureId?: string;
+  driveUploadMs?: number;
   media?: UploadFileSpec;
   slides?: UploadFileSpec;
   createdAt: number;
@@ -56,6 +63,8 @@ interface PersistedSession {
   language: LectureLanguage;
   slideTexts: string[];
   extractVideoSlides?: boolean;
+  lectureId?: string;
+  driveUploadMs?: number;
   media?: PersistedFileSpec;
   slides?: PersistedFileSpec;
   createdAt: number;
@@ -102,6 +111,10 @@ export class ChunkUploadManager {
       language: session.language,
       slideTexts: session.slideTexts,
       ...(session.extractVideoSlides === false ? { extractVideoSlides: false } : {}),
+      ...(session.lectureId ? { lectureId: session.lectureId } : {}),
+      ...(typeof session.driveUploadMs === 'number' && Number.isFinite(session.driveUploadMs) && session.driveUploadMs >= 0
+        ? { driveUploadMs: Math.round(session.driveUploadMs) }
+        : {}),
       media: session.media
         ? {
             name: session.media.name,
@@ -184,6 +197,17 @@ export class ChunkUploadManager {
         language: data.language === 'ar' || data.language === 'en' ? data.language : 'auto',
         slideTexts: Array.isArray(data.slideTexts) ? data.slideTexts.map((t) => String(t || '')) : [],
         extractVideoSlides: data.extractVideoSlides !== false,
+        lectureId:
+          typeof data.lectureId === 'string' && isValidLectureId(data.lectureId)
+            ? data.lectureId
+            : undefined,
+        driveUploadMs:
+          typeof data.driveUploadMs === 'number' &&
+          Number.isFinite(data.driveUploadMs) &&
+          data.driveUploadMs >= 0 &&
+          data.driveUploadMs <= 3600000
+            ? Math.round(data.driveUploadMs)
+            : undefined,
         media,
         slides,
         createdAt: Number(data.createdAt) || Date.now(),
@@ -237,6 +261,8 @@ export class ChunkUploadManager {
     language: LectureLanguage;
     slideTexts: string[];
     extractVideoSlides?: boolean;
+    lectureId?: string;
+    driveUploadMs?: number;
     media?: { name: string; size: number; type: string };
     slides?: { name: string; size: number; type: string };
   }): Promise<UploadSession> {
@@ -296,6 +322,17 @@ export class ChunkUploadManager {
       language: params.language,
       slideTexts: params.slideTexts,
       extractVideoSlides: params.extractVideoSlides !== false,
+      lectureId:
+        typeof params.lectureId === 'string' && isValidLectureId(params.lectureId)
+          ? params.lectureId
+          : undefined,
+      driveUploadMs:
+        typeof params.driveUploadMs === 'number' &&
+        Number.isFinite(params.driveUploadMs) &&
+        params.driveUploadMs >= 0 &&
+        params.driveUploadMs <= 3600000
+          ? Math.round(params.driveUploadMs)
+          : undefined,
       media,
       slides,
       createdAt: now,

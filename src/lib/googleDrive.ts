@@ -255,10 +255,10 @@ export async function downloadAudioFromDrive(
 }
 
 /**
- * Delete a lecture's audio copy from the user's own Google Drive.
- * Only invoke after explicit user confirmation!
+ * Delete any lecture file (audio, video, PDF, or slides) from the user's own Google Drive.
+ * Treats 404 (already deleted) as success.
  */
-export async function deleteAudioFromDrive(
+export async function deleteFileFromDrive(
   fileId: string,
   uid?: string | null,
   tokenOverride?: string
@@ -279,7 +279,18 @@ export async function deleteAudioFromDrive(
   if (res.status === 404 || res.status === 204 || res.ok) {
     return true;
   }
-  throw new Error('تعذّر حذف الملف الصوتي من Google Drive.');
+  throw new Error('تعذّر حذف الملف من Google Drive.');
+}
+
+/**
+ * Delete a lecture's audio copy from the user's own Google Drive.
+ */
+export async function deleteAudioFromDrive(
+  fileId: string,
+  uid?: string | null,
+  tokenOverride?: string
+): Promise<boolean> {
+  return deleteFileFromDrive(fileId, uid, tokenOverride);
 }
 
 function sanitizeSlidesFileName(title: string, fallbackId: string, preferredName?: string): string {

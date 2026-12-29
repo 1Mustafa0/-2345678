@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
@@ -6,6 +7,7 @@ import { sliceSubChunks, type AudioChunk } from './audio.ts';
 import type { VideoSlideFrame } from './videoSlides.ts';
 import type {
   AnalyzedSegment,
+  ChunkTiming,
   Flashcard,
   LectureLanguage,
   McqQuestion,
@@ -27,15 +29,22 @@ export const TRANSCRIBE_MODEL = /^gemini-[a-z0-9.\-]{2,60}$/i.test(RAW_TRANSCRIB
   ? RAW_TRANSCRIBE_MODEL
   : GEMINI_MODEL;
 
-const MODEL_POOL = Array.from(new Set([GEMINI_MODEL, 'gemini-3.5-flash-lite']));
+const MODEL_POOL = Array.from(new Set([GEMINI_MODEL, 'gemini-3.5-flash-lite', 'gemini-helium']));
 const TRANSCRIBE_MODEL_POOL = Array.from(
-  new Set([TRANSCRIBE_MODEL, GEMINI_MODEL, 'gemini-3.5-flash-lite'])
+  new Set([TRANSCRIBE_MODEL, GEMINI_MODEL, 'gemini-3.5-flash-lite', 'gemini-helium'])
 );
 const ATTEMPT_TIMEOUT_MS = 45000;
 const ANALYSIS_TIMEOUT_MS = 70000;
-const TRANSCRIBE_TIMEOUT_MS = 110000;
+const TRANSCRIBE_TIMEOUT_MS = 50000;
 
-const TRANSCRIBE_CONCURRENCY = 2;
+function computeTranscribeTimeoutMs(chunkDurationSec: number): number {
+  if (!Number.isFinite(chunkDurationSec) || chunkDurationSec <= 0) return TRANSCRIBE_TIMEOUT_MS;
+  if (chunkDurationSec <= 60) return 28000;
+  if (chunkDurationSec <= 180) return 38000;
+  return 48000;
+}
+
+const TRANSCRIBE_CONCURRENCY = 3;
 const ANALYSIS_BATCH_SIZE = 85;
 const ANALYSIS_CONTEXT_SIZE = 18;
 const AUDIO_TOPIC_BATCH_SIZE = 140;
@@ -44,7 +53,84 @@ const SUMMARY_BATCH_CHAR_BUDGET = 26000;
 const SUMMARY_CONCURRENCY = 2;
 
 let rateLimitUntilMs = 0;
+let globalRateLimitBackoffUntilMs = 0;
+const modelCooldownUntilMs = new Map<string, number>();
+
+function markModelCooldown(model: string, durationMs: number): void {
+  const until = Date.now() + Math.max(2000, durationMs);
+  const prev = modelCooldownUntilMs.get(model) || 0;
+  if (until > prev) modelCooldownUntilMs.set(model, until);
+}
+
+function pickHealthyModel(pool: string[], startIdx: number): { model: string; idx: number } {
+  const now = Date.now();
+  for (let offset = 0; offset < pool.length; offset++) {
+    const idx = (startIdx + offset) % pool.length;
+    const candidate = pool[idx];
+    if ((modelCooldownUntilMs.get(candidate) || 0) <= now) {
+      return { model: candidate, idx };
+    }
+  }
+  // All models cooling down: pick the one whose cooldown expires earliest.
+  let bestIdx = startIdx % pool.length;
+  let bestUntil = modelCooldownUntilMs.get(pool[bestIdx]) || 0;
+  for (let i = 0; i < pool.length; i++) {
+    const until = modelCooldownUntilMs.get(pool[i]) || 0;
+    if (until < bestUntil) {
+      bestUntil = until;
+      bestIdx = i;
+    }
+  }
+  return { model: pool[bestIdx], idx: bestIdx };
+}
 let transcribeDisabledUntilMs = 0;
+
+export interface CallMetricsCollector {
+  retries: number;
+  rateLimits429: number;
+  timeouts: number;
+  models: Record<string, number>;
+  lastModel: string;
+}
+
+const metricsStorage = new AsyncLocalStorage<CallMetricsCollector>();
+
+export function createCallMetrics(): CallMetricsCollector {
+  return { retries: 0, rateLimits429: 0, timeouts: 0, models: {}, lastModel: '' };
+}
+
+export function mergeCallMetrics(target: CallMetricsCollector, source: CallMetricsCollector): void {
+  target.retries += source.retries;
+  target.rateLimits429 += source.rateLimits429;
+  target.timeouts += source.timeouts;
+  for (const [m, count] of Object.entries(source.models)) {
+    target.models[m] = (target.models[m] || 0) + count;
+  }
+  if (source.lastModel) target.lastModel = source.lastModel;
+}
+
+export function runWithMetrics<T>(
+  collector: CallMetricsCollector,
+  fn: () => Promise<T>
+): Promise<T> {
+  return metricsStorage.run(collector, fn);
+}
+
+export function isGlobalRateLimited(): boolean {
+  return Date.now() < globalRateLimitBackoffUntilMs;
+}
+
+export function triggerRateLimitBackoff(durationMs = 90_000): void {
+  const target = Date.now() + Math.max(1000, durationMs);
+  if (target > globalRateLimitBackoffUntilMs) {
+    globalRateLimitBackoffUntilMs = target;
+  }
+}
+
+export function resetRateLimitBackoffForTest(): void {
+  rateLimitUntilMs = 0;
+  globalRateLimitBackoffUntilMs = 0;
+}
 
 function fastThinkingLevel(model = GEMINI_MODEL): 'minimal' | 'low' {
   // gemini-helium and flash-lite support "minimal" for lowest latency; gemini-4-* require >= "low".
@@ -106,6 +192,8 @@ function pushRateLimitCooldown(ms: number): void {
   if (target > rateLimitUntilMs) {
     rateLimitUntilMs = target;
   }
+  // Never run parallel requests during or shortly after a 429; pin concurrency to 1 for 90s.
+  triggerRateLimitBackoff(90_000);
 }
 
 let cachedClient: GoogleGenAI | null = null;
@@ -171,18 +259,33 @@ async function withRetry<T>(
   pool: string[] = MODEL_POOL
 ): Promise<T> {
   const activePool = pool.length ? pool : MODEL_POOL;
+  const collector = metricsStorage.getStore();
   let last: unknown;
   let modelIdx = 0;
 
   for (let i = 0; i < tries; i++) {
     await waitForRateLimitGate();
-    const activeModel = activePool[modelIdx % activePool.length];
+    const picked = pickHealthyModel(activePool, modelIdx);
+    const activeModel = picked.model;
+    modelIdx = picked.idx;
     try {
-      return await withAttemptTimeout(fn(activeModel), timeoutMs);
+      const value = await withAttemptTimeout(fn(activeModel), timeoutMs);
+      modelCooldownUntilMs.delete(activeModel);
+      if (collector) {
+        collector.models[activeModel] = (collector.models[activeModel] || 0) + 1;
+        collector.lastModel = activeModel;
+      }
+      return value;
     } catch (err) {
       last = err;
       const e = err as { message?: string; status?: number };
       const msg = String(e?.message || err);
+      const isTimeout = /REQUEST_TIMEOUT/i.test(msg);
+      const isRateLimit = isRateLimitError(err);
+      if (collector) {
+        if (isTimeout) collector.timeouts += 1;
+        if (isRateLimit) collector.rateLimits429 += 1;
+      }
       const isNonRetryable =
         /API key|API_KEY_INVALID|PERMISSION_DENIED|UNAUTHENTICATED|INVALID_ARGUMENT/i.test(msg) ||
         e?.status === 400 ||
@@ -192,8 +295,11 @@ async function withRetry<T>(
       if (isNonRetryable || i === tries - 1) {
         break;
       }
-      const isRateLimit = isRateLimitError(err);
+      if (collector) collector.retries += 1;
       const isOverloaded = isOverloadedError(err);
+      if (isTimeout) {
+        markModelCooldown(activeModel, 35_000);
+      }
       if (isRateLimit || isOverloaded) {
         modelIdx = (modelIdx + 1) % activePool.length;
         const suggested = isRateLimit ? parseRetryDelayMs(err) : null;
@@ -202,9 +308,11 @@ async function withRetry<T>(
           : Math.min(25000, Math.round(2500 * Math.pow(1.6, i)));
         const delayMs = (suggested ?? fallbackWait) + Math.floor(Math.random() * 350);
         if (isRateLimit) {
+          markModelCooldown(activeModel, delayMs);
           pushRateLimitCooldown(delayMs);
           await waitForRateLimitGate();
         } else {
+          if (isOverloaded) markModelCooldown(activeModel, 20_000);
           await new Promise((r) => setTimeout(r, delayMs));
         }
       } else {
@@ -216,27 +324,57 @@ async function withRetry<T>(
   throw new Error(explainGeminiError(last));
 }
 
-async function mapWithConcurrency<T, R>(
+export async function mapWithConcurrency<T, R>(
   items: T[],
   limit: number,
   worker: (item: T, index: number) => Promise<R>
 ): Promise<R[]> {
+  if (!items.length) return [];
   const results = new Array<R>(items.length);
   let nextIndex = 0;
+  let activeCount = 0;
+  let settledCount = 0;
+  let firstError: unknown = null;
+  let hasError = false;
 
-  async function runWorker(): Promise<void> {
-    while (nextIndex < items.length) {
-      const current = nextIndex++;
-      results[current] = await worker(items[current], current);
-    }
-  }
+  const getEffectiveLimit = () => (isGlobalRateLimited() ? 1 : Math.max(1, limit));
 
-  const workers = Array.from(
-    { length: Math.min(limit, Math.max(1, items.length)) },
-    () => runWorker()
-  );
-  await Promise.all(workers);
-  return results;
+  return new Promise<R[]>((resolve, reject) => {
+    const launchNext = () => {
+      if (hasError) {
+        if (activeCount === 0) reject(firstError);
+        return;
+      }
+      if (settledCount === items.length) {
+        resolve(results);
+        return;
+      }
+      // Dynamically drop concurrency to 1 immediately when a 429 occurs; never raise during backoff.
+      while (activeCount < getEffectiveLimit() && nextIndex < items.length) {
+        const current = nextIndex++;
+        activeCount += 1;
+        Promise.resolve()
+          .then(() => worker(items[current], current))
+          .then(
+            (val) => {
+              results[current] = val;
+              activeCount -= 1;
+              settledCount += 1;
+              launchNext();
+            },
+            (err) => {
+              activeCount -= 1;
+              if (!hasError) {
+                hasError = true;
+                firstError = err;
+              }
+              if (activeCount === 0) reject(firstError);
+            }
+          );
+      }
+    };
+    launchNext();
+  });
 }
 
 function parseJsonResponse<T>(text: string | undefined): T {
@@ -616,6 +754,7 @@ async function transcribeChunkFast(
       ? `Transcribe this university lecture audio clip accurately in English Latin letters (keep any Arabic words in Arabic script; never transliterate English words into Arabic letters).${vocabHint}`
       : `Transcribe this Egyptian Arabic and English university lecture audio clip accurately. Keep Arabic words in Arabic script, and write ALL English words, technical/medical/scientific terms, and acronyms strictly in English Latin letters (NEVER transliterate English words into Arabic letters).${vocabHint}`;
 
+  const collector = metricsStorage.getStore();
   try {
     const interaction = await withAttemptTimeout(
       audioAi.interactions.create({
@@ -628,13 +767,23 @@ async function transcribeChunkFast(
       } as Parameters<typeof audioAi.interactions.create>[0]),
       ATTEMPT_TIMEOUT_MS
     );
+    if (collector) {
+      collector.models['gemini-3.5-transcribe'] =
+        (collector.models['gemini-3.5-transcribe'] || 0) + 1;
+      collector.lastModel = 'gemini-3.5-transcribe';
+    }
     return String((interaction as { output_text?: string }).output_text || '').trim();
   } catch (err) {
     const msg = String((err as { message?: string })?.message || err);
+    if (collector) {
+      if (/REQUEST_TIMEOUT/i.test(msg)) collector.timeouts += 1;
+      if (isRateLimitError(err)) collector.rateLimits429 += 1;
+    }
     if (isRateLimitError(err)) {
-      // Trip circuit breaker so remaining chunks skip instantly instead of stalling
+      // Trip circuit breaker AND drop concurrency to 1 so remaining chunks don't amplify 429s
       const isDaily = /per day|daily/i.test(msg);
       transcribeDisabledUntilMs = Date.now() + (isDaily ? 60 * 60 * 1000 : 5 * 60 * 1000);
+      triggerRateLimitBackoff(90_000);
     }
     throw err;
   }
@@ -754,21 +903,39 @@ export async function transcribeChunks(
     contextHint?: string;
     cachedByIndex?: Record<number, TranscriptSegment[]>;
     onChunkComplete?: (index: number, segments: TranscriptSegment[]) => Promise<void> | void;
+    onChunkMetrics?: (metrics: ChunkTiming) => void;
     onProgress?: (completed: number, total: number) => Promise<void> | void;
     onQualityEvent?: (evt: { retried?: boolean; healed?: boolean }) => void;
   }
 ): Promise<TranscriptSegment[]> {
   const ai = getClient();
   const audioAi = getAudioClient();
+  const parentMetrics = metricsStorage.getStore();
   let completed = 0;
 
-  // Transcribe chunks with gentle concurrency while resuming from any cached chunks.
+  // Transcribe chunks with 429-aware dynamic concurrency (up to 4 for large lectures when healthy).
+  const initialConcurrency =
+    chunks.length >= 6 && !isGlobalRateLimited() ? 4 : TRANSCRIBE_CONCURRENCY;
   const perChunkSegments = await mapWithConcurrency(
     chunks,
-    TRANSCRIBE_CONCURRENCY,
+    initialConcurrency,
     async (chunk, index) => {
+      const startSec = Number((chunk.offset || 0).toFixed(1));
+      const endSec = Number(((chunk.offset || 0) + (chunk.length || 0)).toFixed(1));
       const cached = options.cachedByIndex?.[index];
       if (cached && cached.length > 0) {
+        options.onChunkMetrics?.({
+          index: index + 1,
+          startSec,
+          endSec,
+          durationMs: 0,
+          model: 'cached',
+          mode: 'cached',
+          retries: 0,
+          rateLimits429: 0,
+          timeouts: 0,
+          words: cached.reduce((sum, s) => sum + countWords(s.text), 0),
+        });
         completed += 1;
         if (options.onProgress) {
           await options.onProgress(completed, chunks.length);
@@ -780,6 +947,18 @@ export async function transcribeChunks(
       // Skip chunks that are virtually pure silence (e.g. a 4-minute intermission/break).
       const silenceDur = (chunk.silences || []).reduce((sum, s) => sum + Math.max(0, s.end - s.start), 0);
       if (chunk.length >= 20 && silenceDur >= chunk.length * 0.96 && activeSec < 3) {
+        options.onChunkMetrics?.({
+          index: index + 1,
+          startSec,
+          endSec,
+          durationMs: 0,
+          model: 'silence-skip',
+          mode: 'silence',
+          retries: 0,
+          rateLimits429: 0,
+          timeouts: 0,
+          words: 0,
+        });
         if (options.onChunkComplete) {
           await options.onChunkComplete(index, []);
         }
@@ -790,7 +969,9 @@ export async function transcribeChunks(
         return [];
       }
 
-      const data = fs.readFileSync(chunk.file).toString('base64');
+      const chunkCollector = createCallMetrics();
+      return runWithMetrics(chunkCollector, async () => {
+      const data = (await fsp.readFile(chunk.file)).toString('base64');
       const termsCount = countGlossaryTerms(options.terms);
       const chunkStartMs = Date.now();
       let chunkModelUsed = '';
@@ -850,7 +1031,7 @@ export async function transcribeChunks(
             return { text: String(interaction.output_text || '').trim(), model };
           },
           4,
-          TRANSCRIBE_TIMEOUT_MS,
+          computeTranscribeTimeoutMs(chunk.length),
           TRANSCRIBE_MODEL_POOL
         );
       };
@@ -921,10 +1102,19 @@ export async function transcribeChunks(
           try {
             options.onQualityEvent?.({ retried: true });
             const [subA, subB] = await sliceSubChunks(chunk, subDir);
-            const [resA, resB] = [
-              await runPlainTranscribe(true, fs.readFileSync(subA.file).toString('base64')),
-              await runPlainTranscribe(true, fs.readFileSync(subB.file).toString('base64')),
-            ];
+            const [bufA, bufB] = await Promise.all([
+              fsp.readFile(subA.file),
+              fsp.readFile(subB.file),
+            ]);
+            const [resA, resB] = isGlobalRateLimited()
+              ? [
+                  await runPlainTranscribe(true, bufA.toString('base64')),
+                  await runPlainTranscribe(true, bufB.toString('base64')),
+                ]
+              : await Promise.all([
+                  runPlainTranscribe(true, bufA.toString('base64')),
+                  runPlainTranscribe(true, bufB.toString('base64')),
+                ]);
             const segsA = splitPlainTextIntoSegments(
               resA.text,
               subA.offset,
@@ -963,8 +1153,25 @@ export async function transcribeChunks(
         }
       }
 
+      const chunkDurationMs = Date.now() - chunkStartMs;
+      const chunkWords = countSegmentWords(shaped);
+      if (parentMetrics) mergeCallMetrics(parentMetrics, chunkCollector);
+      options.onChunkMetrics?.({
+        index: index + 1,
+        startSec,
+        endSec,
+        durationMs: chunkDurationMs,
+        model: chunkModelUsed || chunkCollector.lastModel || 'none',
+        mode: chunkMode,
+        retries: chunkCollector.retries,
+        rateLimits429: chunkCollector.rateLimits429,
+        timeouts: chunkCollector.timeouts,
+        words: chunkWords,
+        ...(chunkRetried ? { qualityRetried: true } : {}),
+      });
+
       console.log(
-        `[transcribe] chunk=${index + 1}/${chunks.length} model=${chunkModelUsed || 'none'} mode=${chunkMode} lang=${options.language} terms=${termsCount} termsChars=${options.terms.length} words=${countSegmentWords(shaped)} retried=${chunkRetried} ms=${Date.now() - chunkStartMs}`
+        `[transcribe] chunk=${index + 1}/${chunks.length} model=${chunkModelUsed || 'none'} mode=${chunkMode} lang=${options.language} terms=${termsCount} termsChars=${options.terms.length} words=${chunkWords} retried=${chunkRetried} retries=${chunkCollector.retries} r429=${chunkCollector.rateLimits429} timeouts=${chunkCollector.timeouts} ms=${chunkDurationMs}`
       );
 
       if (options.onChunkComplete) {
@@ -977,6 +1184,7 @@ export async function transcribeChunks(
       }
 
       return shaped;
+      });
     }
   );
 
@@ -2608,7 +2816,7 @@ export async function generateLectureOverview(
         store: false,
       });
       return String(interaction.output_text || '').trim();
-    }, 2);
+    }, 3);
     return res.replace(/^["«]|["»]$/g, '').slice(0, 550);
   } catch {
     return '';
@@ -2837,12 +3045,26 @@ export async function extractTextsFromVideoSlides(
     return { frames: [], slideTexts: [], slideAssets: [] };
   }
   const ai = getClient();
-  const BATCH_SIZE = 6;
+  const BATCH_SIZE = 10;
+  const OCR_CONCURRENCY = 3;
+  const OCR_DEADLINE_MS = Date.now() + 240_000;
   const ocrByOrigIndex = new Map<number, VideoOcrItem>();
   let done = 0;
 
+  const batches: { startIdx: number; items: VideoSlideFrame[] }[] = [];
   for (let b = 0; b < frames.length; b += BATCH_SIZE) {
-    const batch = frames.slice(b, b + BATCH_SIZE);
+    batches.push({ startIdx: b, items: frames.slice(b, b + BATCH_SIZE) });
+  }
+
+  await mapWithConcurrency(batches, OCR_CONCURRENCY, async ({ startIdx: b, items: batch }) => {
+    if (Date.now() > OCR_DEADLINE_MS) {
+      done = Math.min(done + batch.length, frames.length);
+      if (options.onProgress) {
+        await options.onProgress(done, frames.length);
+      }
+      return;
+    }
+
     const inputParts: ({ type: 'text'; text: string } | { type: 'image'; mime_type: string; data: string })[] = [
       {
         type: 'text',
@@ -2855,7 +3077,7 @@ export async function extractTextsFromVideoSlides(
       const fullPath = path.join(mediaDir, f.filename);
       let b64 = '';
       try {
-        b64 = fs.readFileSync(fullPath).toString('base64');
+        b64 = (await fsp.readFile(fullPath)).toString('base64');
       } catch {
         continue;
       }
@@ -2887,8 +3109,8 @@ export async function extractTextsFromVideoSlides(
           });
           return parseJsonResponse<{ slides?: VideoOcrItem[] }>(interaction.output_text);
         },
-        3,
-        TRANSCRIBE_TIMEOUT_MS
+        2,
+        35_000
       );
 
       for (const item of answer.slides || []) {
@@ -2901,11 +3123,11 @@ export async function extractTextsFromVideoSlides(
       // Keep frames with empty OCR text if a batch fails transiently so slide images are never lost.
     }
 
-    done = Math.min(b + BATCH_SIZE, frames.length);
+    done = Math.min(done + batch.length, frames.length);
     if (options.onProgress) {
       await options.onProgress(done, frames.length);
     }
-  }
+  });
 
   // Filter out non-slide frames ONLY if enough real slides remain.
   const candidateKept: { frame: VideoSlideFrame; title: string; text: string }[] = [];
@@ -3121,8 +3343,89 @@ export async function annotateVideoSegments(
   return out;
 }
 
+const GENERIC_PLACEHOLDER_TITLES = new Set([
+  'محاضرة',
+  'محاضره',
+  'محاضرة جديدة',
+  'محاضره جديده',
+  'محاضرة بدون عنوان',
+  'محاضره بدون عنوان',
+  'محاضرة مسجلة',
+  'محاضره مسجله',
+  'محاضرة مستعادة',
+  'محاضره مستعاده',
+  'محاضرة قيد التسمية',
+  'محاضرة قيد التسمية…',
+  'محاضرة قيد التحليل',
+  'محاضرة قيد التحليل…',
+  'تسجيل صوتي',
+  'تسجيل مباشر',
+  'untitled',
+  'new lecture',
+  'lecture',
+  'lecture recording',
+  'voice recording',
+  'audio recording',
+  'recording',
+  'video',
+  'audio',
+  'slides',
+  'document',
+  'file',
+]);
+
+const UNINFORMATIVE_FILENAME_PATTERNS: RegExp[] = [
+  /\.(mp4|mov|mkv|avi|webm|mp3|m4a|wav|ogg|aac|flac|pdf|pptx?|key|odp)$/i,
+  /^(?:document|doc|video|vid|audio|aud|voice|rec|recording|file|img|dsc|pxl|screen(?:[\s_\-]*record(?:ing)?)?|clip|whatsapp[\s_\-]*(?:audio|video|ptt|image)?|telegram[\s_\-]*(?:audio|video|file)?|lecture|lec|chapter|ch|part|pt|slide|slides|presentation|export|download|output|temp|tmp)[\s_\-]*\d[\d\s_\-.:()]*$/i,
+  /^(?:document|doc|video|vid|audio|aud|voice|rec|recording|file|img|dsc|pxl|clip)[\s_\-]*$/i,
+  /^\d[\d\s_\-.:()]*$/,
+  /^[a-f0-9]{10,}$/i,
+  /^(?:copy\s+of\s+)?(?:unnamed|untitled|new[\s_\-]+(?:doc|file|video|audio|recording|lecture))/i,
+];
+
+function normalizeTitleCompare(s: string): string {
+  return String(s || '')
+    .toLowerCase()
+    .replace(/\.[a-z0-9]{2,5}$/i, '')
+    .replace(/[_\-]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function isFilenameOrPlaceholderTitle(
+  rawTitle?: string | null,
+  fileNames: Array<string | undefined | null> = []
+): boolean {
+  const clean = String(rawTitle || '').trim();
+  if (clean.length < 3) return true;
+
+  // Contains a raw media/document extension directly.
+  if (/\.(mp4|mov|mkv|avi|webm|mp3|m4a|wav|ogg|aac|flac|pdf|pptx?|key|odp)$/i.test(clean)) {
+    return true;
+  }
+
+  const normalized = normalizeTitleCompare(clean);
+  if (normalized.length < 3) return true;
+  if (GENERIC_PLACEHOLDER_TITLES.has(clean.toLowerCase()) || GENERIC_PLACEHOLDER_TITLES.has(normalized)) {
+    return true;
+  }
+  if (UNINFORMATIVE_FILENAME_PATTERNS.some((re) => re.test(clean) || re.test(normalized))) {
+    return true;
+  }
+
+  for (const fn of fileNames) {
+    if (!fn) continue;
+    const rawFn = String(fn).trim().toLowerCase();
+    if (clean.toLowerCase() === rawFn) return true;
+    const normFn = normalizeTitleCompare(fn);
+    if (normFn && normFn.length >= 3 && normalized === normFn) return true;
+  }
+
+  return false;
+}
+
 /**
- * Generates a concise, accurate lecture title (3-8 words) from lecture content
+ * Generates a concise, accurate lecture title (3-8 words) strictly from lecture content
  * using gemini-helium via the Interactions API (store: false).
  */
 function detectSourceLanguage(input: {
@@ -3140,9 +3443,12 @@ function detectSourceLanguage(input: {
     return { latin, arabic };
   };
 
-  // Prefer actual lecture slides + original filename over the always-Arabic generated overview!
+  // Prefer actual lecture slides over any filename or generated overview.
   const slidesCombined = (input.slideTexts || []).slice(0, 12).join(' ').slice(0, 3500);
-  const nameHint = String(input.fallbackName || '').trim();
+  const nameHint =
+    input.fallbackName && !isFilenameOrPlaceholderTitle(input.fallbackName)
+      ? String(input.fallbackName).trim()
+      : '';
   const primary = countScripts(`${slidesCombined} ${nameHint}`);
   if (primary.latin + primary.arabic >= 12) {
     return primary.latin >= primary.arabic ? 'en' : 'ar';
@@ -3171,7 +3477,7 @@ export async function suggestLectureTitle(input: {
   const overview = String(input.overview || '').replace(/\s+/g, ' ').trim().slice(0, 700);
   const slidesSample = (input.slideTexts || [])
     .slice(0, 10)
-    .map((t, i) => `[${i + 1}] ${String(t || '').replace(/\s+/g, ' ').trim().slice(0, 220)}`)
+    .map((t, i) => `[${i + 1}] ${String(t || '').replace(/\s+/g, ' ').trim().slice(0, 240)}`)
     .filter((s) => s.length > 4)
     .join('\n');
   const segSample = (input.segments || [])
@@ -3180,14 +3486,18 @@ export async function suggestLectureTitle(input: {
     .filter(Boolean)
     .join(' ')
     .slice(0, 1200);
-  const hint = String(input.fallbackName || '').replace(/\s+/g, ' ').trim().slice(0, 120);
 
-  // Put slides & filename first so source language dominates; omit Arabic-only overview when lecture is English.
+  // Never pass raw filenames or numeric recording IDs to the model — derive strictly from content.
+  const safeHint =
+    input.fallbackName && !isFilenameOrPlaceholderTitle(input.fallbackName)
+      ? String(input.fallbackName).replace(/\s+/g, ' ').trim().slice(0, 120)
+      : '';
+
   const contextParts = [
     slidesSample ? `SLIDES SAMPLE:\n${slidesSample}` : '',
-    hint ? `FILENAME / CURRENT HINT:\n${hint}` : '',
     segSample ? `TRANSCRIPT SAMPLE:\n${segSample}` : '',
     detectedLang === 'ar' && overview ? `OVERVIEW:\n${overview}` : '',
+    !slidesSample && !segSample && safeHint ? `CONTENT HINT:\n${safeHint}` : '',
   ].filter(Boolean);
 
   if (!contextParts.length) {
@@ -3199,14 +3509,26 @@ export async function suggestLectureTitle(input: {
       ? 'LANGUAGE RULE (STRICT): This lecture is in ENGLISH. Write the title STRICTLY in ENGLISH Latin letters ONLY. Do NOT write, translate, or include ANY Arabic characters in the title!'
       : 'LANGUAGE RULE: This lecture is primarily in Arabic. Write the title in clear Arabic, keeping English technical terms, drug names, and acronyms in English Latin letters when natural.';
 
-  const systemPrompt = `You generate ONE concise, accurate academic lecture title (3 to 8 words max) directly from the lecture's own content and slides.
+  const systemPrompt = `You generate ONE concise, accurate academic lecture title (3 to 8 words max) strictly from the lecture's OWN content (slide 1 heading, slides sample, and spoken transcript).
 ${langHint}
 Rules:
 - Return ONLY the plain title text — no quotes, no prefixes like "Title:" or "عنوان:", no trailing period, no markdown.
-- Capture the core topic taught (avoid generic words like "Lecture Recording" or "محاضرة مسجلة").
+- Capture the core topic actually taught in the lecture (prefer the real heading from the opening slides/explanation).
+- NEVER return a filename, file extension (.mp4, .pdf, .mp3, .webm), recording ID, or random numbers (like "document_5830234992684310736").
+- Avoid generic words like "Lecture Recording", "Untitled", or "محاضرة مسجلة".
 - Max 80 characters.`;
 
   const model = 'gemini-helium';
+  const sanitizeTitle = (text: string) =>
+    text
+      .replace(/^["'«»`*#\-–—:\s]+/, '')
+      .replace(/["'«»`*.\s]+$/, '')
+      .replace(/^(title|عنوان|العنوان)\s*[:：\-]\s*/i, '')
+      .replace(/\.(mp4|mov|mkv|avi|webm|mp3|m4a|wav|ogg|pdf|pptx?)$/i, '')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 100);
+
   const runOnce = async (extraReminder = '') => {
     const interaction = await withRetry(
       async () =>
@@ -3225,13 +3547,7 @@ Rules:
         .split(/\r?\n/)
         .map((l) => l.trim())
         .find(Boolean) || '';
-    return raw
-      .replace(/^["'«»`*#\-–—:\s]+/, '')
-      .replace(/["'«»`*.\s]+$/, '')
-      .replace(/^(title|عنوان|العنوان)\s*[:：\-]\s*/i, '')
-      .replace(/\s+/g, ' ')
-      .trim()
-      .slice(0, 100);
+    return sanitizeTitle(raw);
   };
 
   let cleaned = await runOnce();
@@ -3240,18 +3556,19 @@ Rules:
       '\nCRITICAL RETRY: Your previous answer contained Arabic letters. Respond ONLY with English Latin letters (A-Z, numbers, spaces)!'
     );
   }
-  if (detectedLang === 'en' && /[\u0600-\u06FF]/.test(cleaned)) {
-    // Hard safety fallback: clean English filename or first Latin line from slides.
-    const fromHint = hint.replace(/[\u0600-\u06FF]+/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!cleaned || isFilenameOrPlaceholderTitle(cleaned)) {
+    // Hard safety fallback: pull the first informative heading from slide texts or overview.
     const firstSlideLine = (input.slideTexts || [])
-      .map((t) => String(t || '').split(/\r?\n/).find((ln) => /[A-Za-z]{3,}/.test(ln)) || '')
-      .find(Boolean);
-    const safeFallback = (fromHint.length >= 3 ? fromHint : (firstSlideLine || '').trim())
-      .replace(/[^\x20-\x7E]/g, ' ')
-      .replace(/\s+/g, ' ')
-      .trim()
-      .slice(0, 80);
-    if (safeFallback.length >= 3) cleaned = safeFallback;
+      .flatMap((t) => String(t || '').split(/\r?\n/))
+      .map((ln) => sanitizeTitle(ln))
+      .find((ln) => ln.length >= 6 && !isFilenameOrPlaceholderTitle(ln));
+    const firstOverviewPhrase = sanitizeTitle(overview.split(/[.!،\n]/)[0] || '');
+    const contentFallback =
+      (detectedLang === 'en' && firstSlideLine && !/[\u0600-\u06FF]/.test(firstSlideLine)
+        ? firstSlideLine
+        : firstSlideLine || firstOverviewPhrase)
+        .slice(0, 80);
+    if (contentFallback.length >= 3) cleaned = contentFallback;
   }
 
   if (!cleaned) {
@@ -3317,6 +3634,10 @@ export interface NormalizeTermsResult<T extends { text: string }> {
   skippedNoop: number;
   timedOutEarly?: boolean;
   pairs: AppliedReplacementPair[];
+  totalLines?: number;
+  pass2Lines?: number;
+  pass1Ms?: number;
+  pass2Ms?: number;
 }
 
 function escapeRegExp(s: string): string {
@@ -3387,7 +3708,7 @@ export function applyReplacementPairs(
     }
     seenKeys.add(dedupeKey);
 
-    if (from.replace(/\s+/g, ' ') === to) {
+    if (from.replace(/\s+/g, ' ').toLowerCase() === to.toLowerCase()) {
       skippedNoop += 1;
       continue;
     }
@@ -3588,6 +3909,98 @@ export function applyReplacementPairs(
   return { text, applied, rejected, skippedNoop };
 }
 
+const CORE_SAFE_AR_WORDS = new Set([
+  'ال', 'وال', 'لل', 'بال', 'فال', 'كال', 'ولل', 'فلل',
+  'بتاعت', 'بتاعتها', 'بتاعها', 'بتاعته', 'بتوعها', 'بتوعهم',
+  'في', 'من', 'على', 'إلى', 'الى', 'عن', 'مع', 'ده', 'دي', 'ديت', 'دوت', 'دول', 'اللي', 'الي',
+  'يعني', 'عشان', 'علشان', 'أو', 'او', 'بس', 'مش', 'كان', 'كانت', 'يكون', 'تكون', 'بيكون', 'بتكون', 'وبكون',
+  'هو', 'هي', 'هم', 'إحنا', 'احنا', 'أنا', 'انا', 'إنت', 'انت', 'بتاع', 'بتاعة', 'بتوع',
+  'كل', 'بعض', 'عند', 'عندنا', 'عنده', 'عندها', 'فيه', 'فيها', 'بعد', 'قبل',
+  'بين', 'تحت', 'فوق', 'هنا', 'هناك', 'كده', 'كدا', 'دلوقتي', 'بقى', 'يبقى', 'بيبقى', 'وبيبقى', 'وبتبقى', 'بتبقى', 'تبقى',
+  'لو', 'إن', 'ان', 'أن', 'لأن', 'لان', 'لكن', 'حتى', 'لازم', 'ممكن', 'جدا',
+  'جداً', 'قوي', 'أوي', 'اوي', 'أول', 'اول', 'تاني', 'تالت', 'ثاني', 'ثالث', 'زي',
+  'إزاي', 'ازاي', 'ليه', 'إيه', 'ايه', 'إه', 'اه', 'يا', 'فين', 'امتى', 'إمتى', 'ولا', 'لا', 'ما',
+  'لم', 'لن', 'قد', 'هل', 'هذا', 'هذه', 'ذلك', 'تلك', 'التي', 'الذي', 'الذين',
+  'كما', 'أيضا', 'أيضاً', 'ايضا', 'وهو', 'وهي', 'وده', 'ودي', 'ومع', 'وفي', 'ومن',
+  'وعلى', 'ولما', 'لما', 'لحد', 'غير', 'دون', 'بدون', 'ضد', 'خلال', 'حول',
+  'بنقول', 'بتقول', 'نقول', 'نشوف', 'هنشوف', 'بيجي', 'بتيجي', 'بيعمل', 'بتعمل', 'تعمل', 'يعمل',
+  'بيحصل', 'بتحصل', 'يحصل', 'تحصل', 'يحصلها', 'تحصلها', 'بيشتغل', 'بتشتغل', 'بنستخدم', 'نستخدم', 'تستخدم',
+  'مهم', 'مهمة', 'مثال', 'مثلا', 'مثلاً', 'كمان', 'طبعا', 'طبعاً', 'أكتر', 'اكتر', 'أكثر', 'أقل', 'اقل',
+  'حاجة', 'حاجات', 'طريقة', 'شكل', 'نوع', 'جزء', 'فرق', 'نقطة', 'حالة', 'وقت', 'يوم',
+  'لها', 'له', 'لهم', 'لنا', 'ليها', 'معاها', 'معاه', 'منها', 'منه', 'فترة', 'شهور', 'أيام', 'ساعات',
+  'الدواء', 'العلاج', 'المريض', 'الجرعة', 'الحمل', 'المرض', 'الدم', 'الجسم', 'القلب',
+  'المخ', 'الكبد', 'الكلى', 'الرئة', 'العين', 'العضلات', 'العظام', 'الجلد', 'الالتهاب',
+  'التهاب', 'ألم', 'وجع', 'سبب', 'نتيجة', 'تأثير', 'أعراض', 'مضاعفات', 'فائدة',
+  'السؤال', 'الامتحان', 'الإجابة', 'الدرس', 'المحاضرة', 'الفصل', 'الشرح', 'الفكرة',
+  'نفس', 'تانية', 'آخر', 'أخرى', 'اخرى', 'كبير', 'صغير', 'عالي', 'واطي',
+  'واحد', 'اتنين', 'اثنين', 'تلاتة', 'ثلاثة', 'أربعة', 'اربعة', 'خمسة', 'ستة',
+  'سبعة', 'تمانية', 'تسعة', 'عشرة', 'تمام', 'طيب', 'خلاص', 'يلا', 'بص', 'بصوا',
+  'شوف', 'شوفوا', 'فاهم', 'فاهمين', 'واضح', 'صح', 'غلط', 'أيوة', 'ايوه', 'نعم',
+]);
+
+const SUSPICIOUS_TRANSLIT_RE =
+  /(?:يشن|يزم|يتي|ينس|تور|بتور|سيشن|فانكشن|كويري|ألجوريزم|داتابيز|نورمال|أبنورمال|فيرست|سكند|ثرد|فورث|مايلد|مودريت|سيفر|ميجر|ماينر|كومون|هاير|توتال|بارشال|دايركت|إندايركت|بوزيتيف|نيجاتيف|برايمري|تيرشري|سنجل|دابل|تربل|سمول|لارج|شورت|لونج|بيج|بريج|بريجن|لاكتيش|تيرات|فيتوس|بلاسنت|أبسورب|ديستريب|إكسكري|ريسبت|هيبات|رينال|أكيوت|كرونيك|ستاتوس|سيديش|أتاكس|توكسيس|كونترإند|بايوفيل|إبيليب|سيجر|ترايمست|كومبلين|سيمبتوم|سلايد|تيبل|سيستم|بروسيس|ستيب|ستيدج|سكور|رينج|أوبشن|بوينت|تشانل|هايبوت|هايبرت|برونكو|فالبرو|لاموتر|ليفيتير|جابابنت|كرباماز|فينايت|تشين|كالسي|صودي|بوتاسي|أسيد|بروم|[پچگڤژ])/;
+
+const ACRONYM_SPELLOUT_RE =
+  /(?:إيه\s+بي|بي\s+آي|سي\s+بي|إس\s+كيو|جي\s+إيه|سي\s+إن|إي\s+إي|إم\s+آر|إل\s+دي|إتش\s+دي|تي\s+بي|آي\s+في|دي\s+إن|آر\s+إن|سي\s+إس)/;
+
+const ARABIC_COMMON_ADJ_PAIR_RE =
+  /(?:^|\s)(?:مور|ليس|ليست|هاي|لور|لو\s+(?:دوز|ريسك|ليفل|ريت|بوينت)|إيرلي|والليت|ليت|سيم|أذر|نكست|لاست|مين|ريت|تايب|فيز|تست|فورم|دوز|ليفل|جروب|كلاس|كيس|سايد|هاف|لايف|أنتي|بيشنت)(?:\s|$)/;
+
+/**
+ * Determines whether a transcript line warrants a targeted Pass 2 terminology audit.
+ * Designed to avoid wasting tokens on clearly pure-Arabic lines while catching every
+ * suspicious transliteration, mixed Arabic+Latin boundary, long loanword, or learned stem.
+ */
+export function isLineSuspiciousForTermAudit(
+  text: string,
+  learnedFromStems: ReadonlySet<string> = new Set()
+): boolean {
+  const clean = String(text || '').trim();
+  if (!clean || !/[\u0600-\u06FF]{2,}/.test(clean)) return false;
+
+  // 1. Learned transliterated stems applied elsewhere in Pass 1 (highest recall).
+  if (learnedFromStems.size > 0) {
+    for (const stem of learnedFromStems) {
+      if (stem.length >= 3 && clean.includes(stem)) return true;
+    }
+  }
+
+  // 2. Phonetic transliteration patterns, borrowed letters, acronym spell-outs, or English modifier words in Arabic script.
+  if (SUSPICIOUS_TRANSLIT_RE.test(clean)) return true;
+  if (ACRONYM_SPELLOUT_RE.test(clean)) return true;
+  if (ARABIC_COMMON_ADJ_PAIR_RE.test(clean)) return true;
+
+  // 2b. Glued mixed-script tokens like "أنxiety" (excluding standard Arabic prefixes و/ب/ل/ف/ك/الـ).
+  const rawTokens = clean.split(/\s+/).filter(Boolean);
+  for (const tok of rawTokens) {
+    const stripped = tok.replace(/^[وفبلك]?الـ?/, '').replace(/^[وفبلك]/, '');
+    if (/[\u0621-\u064A][A-Za-z]|[A-Za-z][\u0621-\u064A]/.test(stripped)) {
+      return true;
+    }
+  }
+
+  // 3. Very long Arabic token (>= 10 Arabic letters without spaces) — often a medical/CS transliteration.
+  const arTokens = clean.match(/[\u0621-\u064A\u0640]{2,}/g) || [];
+  if (arTokens.some((tok) => tok.replace(/\u0640/g, '').length >= 10)) return true;
+
+  // 4. Adjacent-to-English rule: any non-core Arabic word immediately before or after a Latin word.
+  const tokens = clean.split(/\s+/).filter(Boolean);
+  for (let i = 0; i < tokens.length; i++) {
+    const isLatin = /[A-Za-z]{2,}/.test(tokens[i]);
+    if (!isLatin) continue;
+    for (const neighbor of [tokens[i - 1], tokens[i + 1]]) {
+      if (!neighbor) continue;
+      const arWord = neighbor.replace(/[^\u0621-\u064A]/g, '');
+      if (arWord.length >= 2 && !CORE_SAFE_AR_WORDS.has(arWord)) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
 /**
  * Dedicated multi-pass post-transcription editor that returns ONLY `{ from, to }`
  * replacement pairs and applies them deterministically in code — guaranteeing
@@ -3613,6 +4026,10 @@ export async function normalizeEnglishTermsInSegments<T extends { text: string }
       rejectedPairs: 0,
       skippedNoop: 0,
       pairs: [],
+      totalLines: 0,
+      pass2Lines: 0,
+      pass1Ms: 0,
+      pass2Ms: 0,
     };
   }
   const ai = getClient();
@@ -3625,20 +4042,16 @@ export async function normalizeEnglishTermsInSegments<T extends { text: string }
     ? `SLIDE VOCABULARY (use this exact English spelling whenever a word sounds like any term below):\n${terms}\n\n`
     : '';
 
-  const BATCH_SIZE = 16;
-  const allBatches: Array<Array<{ idx: number; text: string }>> = [];
-  for (let start = 0; start < segments.length; start += BATCH_SIZE) {
-    const chunk: Array<{ idx: number; text: string }> = [];
-    for (let j = start; j < Math.min(segments.length, start + BATCH_SIZE); j++) {
-      const txt = String(segments[j].text || '').trim();
-      if (txt && /[\u0600-\u06FF]{2,}/.test(txt)) {
-        chunk.push({ idx: j, text: txt });
-      }
+  const BATCH_SIZE = 36;
+  const allArabicLines: Array<{ idx: number; text: string }> = [];
+  for (let j = 0; j < segments.length; j++) {
+    const txt = String(segments[j].text || '').trim();
+    if (txt && /[\u0600-\u06FF]{2,}/.test(txt)) {
+      allArabicLines.push({ idx: j, text: txt });
     }
-    if (chunk.length > 0) allBatches.push(chunk);
   }
 
-  if (!allBatches.length) {
+  if (!allArabicLines.length) {
     return {
       segments,
       fixedCount: 0,
@@ -3648,16 +4061,32 @@ export async function normalizeEnglishTermsInSegments<T extends { text: string }
       rejectedPairs: 0,
       skippedNoop: 0,
       pairs: [],
+      totalLines: 0,
+      pass2Lines: 0,
+      pass1Ms: 0,
+      pass2Ms: 0,
     };
   }
 
+  const chunkLines = (lines: Array<{ idx: number; text: string }>) => {
+    const outBatches: Array<Array<{ idx: number; text: string }>> = [];
+    for (let start = 0; start < lines.length; start += BATCH_SIZE) {
+      outBatches.push(lines.slice(start, start + BATCH_SIZE));
+    }
+    return outBatches;
+  };
+
   const out = segments.map((s) => ({ ...s }));
   const modifiedIndices = new Set<number>();
+  const learnedFromStems = new Set<string>();
   const allAppliedPairs: AppliedReplacementPair[] = [];
   let totalRejectedPairs = 0;
   let totalSkippedNoop = 0;
   let passesRun = 0;
   let timedOutEarly = false;
+  let pass1Ms = 0;
+  let pass2Ms = 0;
+  let pass2LinesCount = 0;
 
   const baseSystemPrompt = `You are a meticulous bilingual medical/scientific/CS transcript editor for Egyptian university lectures.
 Your ONLY task: read EVERY SINGLE ARABIC WORD out loud phonetically. If it sounds like ANY English word — EVEN everyday spoken English words used in class, NOT just rare drug names! — and it was spelled phonetically in Arabic letters (transliteration), emit a REPLACEMENT PAIR { "from": "<exact Arabic substring from the line>", "to": "<exact English Latin replacement>" }.
@@ -3696,16 +4125,16 @@ ADJACENT-TO-ENGLISH RULE (HIGHEST PRIORITY):
 
 CRITICAL RULES:
 - "from" MUST be copied verbatim from the input line (exact characters, including attached الـ / والـ / بالـ / للـ / و when present) AND MUST contain Arabic letters. Prefer emitting the bare stem (e.g. "سكند" -> "second") when it covers repeated forms, OR include the exact attached Arabic prefix in BOTH "from" and "to" (e.g. "وسكند" -> "و second", "والليت" -> "والـ late", "الفيرست" -> "الـ first").
-- "to" MUST contain English Latin letters AND MUST differ from "from" — NEVER emit no-op pairs (where from === to), NEVER emit pairs for words already in English, and NEVER emit Arabic-to-Arabic spelling changes.
+- "to" MUST contain English Latin letters AND MUST differ from "from" — already-English Latin words in the input line are already done! NEVER echo them in replacements, NEVER emit no-op pairs (where from === to), and NEVER emit Arabic-to-Arabic spelling changes.
 - Keep genuine Arabic words (الحمل، الدواء، المريض، الجرعة، التهاب، مخ، قلب، كبد، كلى، يعني، علشان، عشان، بتاع، ده، دي، اللي، في، من، على، بيشتغل، مهم، بيجي، بنقول، عندنا، ممكن، لازم، كده، دلوقتي، أول، تاني، تالت، أكتر، أقل، كمان، لو بمعنى if، أو، بس، مش، كان، بيبقى) untouched — NEVER emit a pair for them!
 - Watch short ambiguous Arabic words: convert "لو" -> "low" ONLY inside an English modifier phrase like "لو دوز" / "لو ريسك" / "لو ليفل" (NEVER when "لو" means "if", as in "لو البيشنت"). Same for "ليس" ("less" vs Arabic negation).
 - Return ONLY lines that have at least one actual Arabic→English replacement pair. If no word in the batch needs changing, return { "corrections": [] }. Respond strictly as JSON matching the schema.`;
 
-  let activeBatchIndexes = allBatches.map((_, idx) => idx);
-  let lastFailedBatchIndexes: number[] = [];
+  let activeLines = allArabicLines;
+  let lastFailedBatchCount = 0;
 
   for (let pass = 1; pass <= maxPasses; pass++) {
-    if (!activeBatchIndexes.length) break;
+    if (!activeLines.length) break;
     if (pass > 1 && timeBudgetMs > 0 && Date.now() - startedAt >= timeBudgetMs) {
       timedOutEarly = true;
       console.log(
@@ -3713,22 +4142,28 @@ CRITICAL RULES:
       );
       break;
     }
+
+    const passStartMs = Date.now();
     passesRun = pass;
     const isAuditPass = pass > 1;
+    if (pass === 2) pass2LinesCount = activeLines.length;
+
+    const batches = chunkLines(activeLines);
     const systemPrompt = isAuditPass
       ? `${baseSystemPrompt}\n\nPASS ${pass} FINAL PHONETIC AUDIT: Read EVERY single remaining Arabic word out loud — especially EVERY word immediately before or after an English Latin word! Catch ANY leftover ordinal/quantifier/comparator/adjective or everyday English word still in Arabic letters (like مور -> more, سكند -> second, وسكند -> و second, ثرد -> third, وثرد -> و third, الفيرست -> الـ first, السكند -> الـ second, والليت -> والـ late, هاير -> higher, مايلد -> mild, سيفر -> severe, البريجنانسي -> الـ pregnancy, اللاكتيشن -> الـ lactation).`
       : baseSystemPrompt;
 
-    const passTouchedBatches = new Set<number>();
-    const passFailedBatches: number[] = [];
+    const passTouchedLineIds = new Set<number>();
+    const passFailedLineIds = new Set<number>();
+    let passFailedBatchCount = 0;
     const passRejectedReasons: Record<string, number> = {};
     let passAppliedCount = 0;
     let passRejectedCount = 0;
     let passSkippedNoop = 0;
     let completedInPass = 0;
 
-    await mapWithConcurrency(activeBatchIndexes, 4, async (batchIdx) => {
-      const batch = allBatches[batchIdx];
+    // Concurrency 3 when healthy (halves latency across batches); drops straight to 1 on ANY 429.
+    await mapWithConcurrency(batches, 3, async (batch, batchIdx) => {
       const linesText = batch
         .filter((b) => /[\u0600-\u06FF]{2,}/.test(String(out[b.idx].text || '')))
         .map((b) => `[${b.idx}] ${String(out[b.idx].text || '').trim()}`)
@@ -3746,12 +4181,16 @@ CRITICAL RULES:
               model,
               system_instruction: systemPrompt,
               input: `${slideVocabNote}INPUT LINES:\n${linesText}`,
-              response_format: TERM_FIX_SCHEMA,
+              response_format: {
+                type: 'text',
+                mime_type: 'application/json',
+                schema: TERM_FIX_SCHEMA,
+              },
               generation_config: { thinking_level: 'low' },
               store: false,
             }),
-          4,
-          55000
+          3,
+          35000
         );
         const parsed = parseJsonResponse<{
           corrections?: Array<{ i: number; replacements?: ReplacementPair[] }>;
@@ -3771,53 +4210,94 @@ CRITICAL RULES:
           if (res.applied.length > 0 && res.text !== orig) {
             out[c.i] = { ...out[c.i], text: res.text };
             modifiedIndices.add(c.i);
-            passTouchedBatches.add(batchIdx);
+            passTouchedLineIds.add(c.i);
             passAppliedCount += res.applied.length;
             for (const p of res.applied) {
               allAppliedPairs.push({ i: c.i, from: p.from, to: p.to });
+              // Learn bare stem so any other line still containing this transliterated term is audited in Pass 2.
+              const bareFrom = String(p.from || '').trim().replace(/^[وفبلك]?الـ?/, '').trim();
+              if (bareFrom.length >= 3 && /[\u0621-\u064A]{3,}/.test(bareFrom)) {
+                learnedFromStems.add(bareFrom);
+              }
             }
           }
         }
       } catch (err) {
-        passFailedBatches.push(batchIdx);
+        passFailedBatchCount += 1;
+        for (const b of batch) passFailedLineIds.add(b.idx);
         console.warn(
-          `[normalize-terms] pass=${pass} batch=${batchIdx + 1}/${allBatches.length} terms=${termsCount} failed:`,
+          `[normalize-terms] pass=${pass} batch=${batchIdx + 1}/${batches.length} terms=${termsCount} failed:`,
           err instanceof Error ? err.message : err
         );
       }
       completedInPass += 1;
       if (pass === 1) {
-        opts.onProgress?.(completedInPass, activeBatchIndexes.length);
+        opts.onProgress?.(completedInPass, batches.length);
       }
     });
 
-    const reasonSummary = Object.entries(passRejectedReasons)
-      .map(([k, v]) => `${k}:${v}`)
-      .join(',');
-    console.log(
-      `[normalize-terms] pass=${pass} batches=${activeBatchIndexes.length} failed=${passFailedBatches.length} terms=${termsCount} appliedPairs=${passAppliedCount} rejectedPairs=${passRejectedCount}${passSkippedNoop ? ` skippedNoop=${passSkippedNoop}` : ''}${reasonSummary ? ` reasons=${reasonSummary}` : ''} linesChanged=${modifiedIndices.size}`
-    );
+    const passElapsedMs = Date.now() - passStartMs;
+    if (pass === 1) pass1Ms = passElapsedMs;
+    else pass2Ms += passElapsedMs;
 
-    lastFailedBatchIndexes = passFailedBatches;
-
-    const nextSet = new Set<number>([...passTouchedBatches, ...passFailedBatches]);
-    if (passAppliedCount === 0 && passFailedBatches.length === 0) break;
-    if (pass > 1 && passAppliedCount === 0 && passFailedBatches.length === activeBatchIndexes.length) {
-      break;
+    if (passFailedBatchCount > 0) {
+      const reasonSummary = Object.entries(passRejectedReasons)
+        .map(([k, v]) => `${k}:${v}`)
+        .join(',');
+      console.warn(
+        `[normalize-terms] pass=${pass} lines=${activeLines.length}/${allArabicLines.length} batches=${batches.length} failedBatches=${passFailedBatchCount} terms=${termsCount} applied=${passAppliedCount} skipped=${passRejectedCount + passSkippedNoop}${reasonSummary ? ` reasons=${reasonSummary}` : ''} linesChanged=${modifiedIndices.size} ms=${passElapsedMs}`
+      );
+    } else {
+      const ignoredTotal = passRejectedCount + passSkippedNoop;
+      console.log(
+        `[normalize-terms] pass=${pass} lines=${activeLines.length}/${allArabicLines.length} batches=${batches.length} terms=${termsCount} applied=${passAppliedCount}${ignoredTotal ? ` ignored=${ignoredTotal}` : ''} linesChanged=${modifiedIndices.size} ms=${passElapsedMs}`
+      );
     }
-    activeBatchIndexes = [...nextSet].sort((a, b) => a - b);
+
+    lastFailedBatchCount = passFailedBatchCount;
+
+    if (pass >= maxPasses) break;
+    if (pass > 1 && passAppliedCount === 0 && passFailedBatchCount === 0) break;
+    if (pass > 1 && passAppliedCount === 0 && passFailedBatchCount === batches.length) break;
+
+    // Pass 2+: audit ONLY suspicious lines (modified lines, failed lines, lines containing learned stems
+    // from Pass 1, or lines matching phonetic/adjacent-to-English suspicion heuristics) — skipping clean lines.
+    const nextLines: Array<{ idx: number; text: string }> = [];
+    for (const entry of allArabicLines) {
+      const currentText = String(out[entry.idx].text || '').trim();
+      if (!currentText || !/[\u0600-\u06FF]{2,}/.test(currentText)) continue;
+      if (pass === 1) {
+        const isSuspicious =
+          passTouchedLineIds.has(entry.idx) ||
+          passFailedLineIds.has(entry.idx) ||
+          isLineSuspiciousForTermAudit(currentText, learnedFromStems);
+        if (isSuspicious) {
+          nextLines.push({ idx: entry.idx, text: currentText });
+        }
+      } else {
+        // For optional Pass 3, only re-audit lines modified or failed in Pass 2.
+        if (passTouchedLineIds.has(entry.idx) || passFailedLineIds.has(entry.idx)) {
+          nextLines.push({ idx: entry.idx, text: currentText });
+        }
+      }
+    }
+    activeLines = nextLines;
   }
 
   return {
     segments: out,
     fixedCount: modifiedIndices.size,
     passesRun,
-    failedBatches: lastFailedBatchIndexes.length,
+    failedBatches: lastFailedBatchCount,
     appliedPairs: allAppliedPairs.length,
     rejectedPairs: totalRejectedPairs,
     skippedNoop: totalSkippedNoop,
     timedOutEarly,
     pairs: allAppliedPairs,
+    totalLines: allArabicLines.length,
+    pass2Lines: pass2LinesCount,
+    pass1Ms,
+    pass2Ms,
   };
 }
 
@@ -3849,5 +4329,641 @@ export async function normalizeEnglishTermsInTexts(
     rejectedPairs: res.rejectedPairs,
   };
 }
+
+const LECTURE_QA_SCHEMA = {
+  type: 'object',
+  properties: {
+    answer: {
+      type: 'string',
+      description:
+        'Clear, concise Arabic answer grounded strictly in the lecture content, preserving English technical terms in Latin script.',
+    },
+    foundInLecture: {
+      type: 'boolean',
+      description:
+        'True only if the provided lecture transcript or slides directly address the question.',
+    },
+    citations: {
+      type: 'array',
+      description: 'Up to 4 exact lecture references supporting the answer.',
+      items: {
+        type: 'object',
+        properties: {
+          slide: { type: 'integer' },
+          startSec: { type: 'number' },
+          label: { type: 'string' },
+        },
+        required: ['slide', 'startSec', 'label'],
+      },
+    },
+  },
+  required: ['answer', 'foundInLecture', 'citations'],
+};
+
+function formatTimestampForPrompt(sec: number): string {
+  const safe = Math.max(0, Math.floor(sec || 0));
+  const m = Math.floor(safe / 60);
+  const s = safe % 60;
+  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+}
+
+function scoreTextMatch(text: string, tokens: string[]): number {
+  if (!tokens.length || !text) return 0;
+  const hay = text.toLowerCase();
+  let score = 0;
+  for (const t of tokens) {
+    if (hay.includes(t)) score += t.length >= 4 ? 2 : 1;
+  }
+  return score;
+}
+
+export async function answerLectureQuestion(params: {
+  question: string;
+  lectureTitle: string;
+  sectionMode: SectionMode;
+  slideCount: number;
+  segments: AnalyzedSegment[];
+  slideSummaries: SlideSummary[];
+  slideTexts: string[];
+  history?: { role: 'user' | 'assistant'; text: string }[];
+}): Promise<{
+  answer: string;
+  citations: { slide: number; startSec: number; label: string }[];
+  foundInLecture: boolean;
+}> {
+  const ai = getClient();
+  const unitLabel = params.sectionMode === 'topics' ? 'المحور' : 'السلايد';
+  const maxSlide = Math.max(1, params.slideCount || params.slideTexts.length || 1);
+
+  const qTokens = params.question
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s]+/gu, ' ')
+    .split(/\s+/)
+    .filter((w) => w.length >= 2)
+    .slice(0, 12);
+
+  const slideEntries: { slide: number; score: number; block: string }[] = [];
+  const totalSlides = Math.max(
+    params.slideSummaries.length,
+    params.slideTexts.length,
+    params.slideCount || 0
+  );
+  for (let s = 1; s <= totalSlides; s++) {
+    const sum = params.slideSummaries.find((x) => x.slide === s);
+    const rawTxt = String(params.slideTexts[s - 1] || '').replace(/\s+/g, ' ').trim();
+    const parts: string[] = [];
+    if (sum?.title) parts.push(`Title: ${sum.title}`);
+    if (sum?.takeaway) parts.push(`Summary: ${sum.takeaway}`);
+    if (sum?.bullets?.length) parts.push(`Points: ${sum.bullets.slice(0, 4).join(' | ')}`);
+    if (rawTxt) parts.push(`Text: ${rawTxt.slice(0, 260)}`);
+    if (!parts.length) continue;
+    const block = `[${unitLabel} ${s}] ${parts.join(' — ')}`;
+    slideEntries.push({ slide: s, score: scoreTextMatch(block, qTokens), block });
+  }
+
+  const selectedSlides = new Set<number>();
+  let slideBudget = 11000;
+  const sortedSlides = [...slideEntries].sort((a, b) => b.score - a.score || a.slide - b.slide);
+  for (const e of sortedSlides) {
+    if (e.score <= 0) break;
+    if (slideBudget - e.block.length < 0 && selectedSlides.size > 0) break;
+    selectedSlides.add(e.slide);
+    slideBudget -= e.block.length;
+  }
+  for (const e of slideEntries) {
+    if (selectedSlides.has(e.slide)) continue;
+    if (slideBudget - e.block.length < 0) break;
+    selectedSlides.add(e.slide);
+    slideBudget -= e.block.length;
+  }
+  const slidesBlock = slideEntries
+    .filter((e) => selectedSlides.has(e.slide))
+    .map((e) => e.block)
+    .join('\n');
+
+  const segEntries = params.segments
+    .filter((seg) => seg && seg.text && seg.text.trim().length > 0)
+    .map((seg, idx) => {
+      const s = Math.min(maxSlide, Math.max(1, Number(seg.slide || 1)));
+      const t = Math.max(0, Number(seg.start || 0));
+      const line = `[${unitLabel} ${s} @ ${formatTimestampForPrompt(t)} | ${Math.round(t)}s${seg.important ? ' | IMPORTANT' : ''}] ${seg.text.trim().slice(0, 300)}`;
+      const score = scoreTextMatch(seg.text, qTokens) + (seg.important ? 0.5 : 0);
+      return { idx, slide: s, startSec: t, score, line };
+    });
+
+  let segBudget = 16000;
+  const pickedSegIdxs = new Set<number>();
+  const topSegs = [...segEntries].sort((a, b) => b.score - a.score || a.idx - b.idx);
+  for (const e of topSegs) {
+    if (e.score <= 0.5 && pickedSegIdxs.size >= 40) break;
+    if (segBudget - e.line.length < 0 && pickedSegIdxs.size > 0) break;
+    pickedSegIdxs.add(e.idx);
+    segBudget -= e.line.length;
+  }
+  for (const e of segEntries) {
+    if (pickedSegIdxs.has(e.idx)) continue;
+    if (segBudget - e.line.length < 0) break;
+    pickedSegIdxs.add(e.idx);
+    segBudget -= e.line.length;
+  }
+  const transcriptBlock = segEntries
+    .filter((e) => pickedSegIdxs.has(e.idx))
+    .map((e) => e.line)
+    .join('\n');
+
+  const historyBlock = (params.history || [])
+    .slice(-4)
+    .map((h) => `${h.role === 'user' ? 'Student' : 'Tutor'}: ${String(h.text || '').slice(0, 360)}`)
+    .join('\n');
+
+  const systemInstruction = `You are a helpful Egyptian Arabic university tutor answering a student's question STRICTLY from the provided lecture slides and transcript.
+Rules:
+1. Answer clearly in Egyptian/simple Arabic while keeping English technical terms, acronyms, and formulas in Latin letters.
+2. NEVER invent information that is not in the lecture. If the lecture does not cover the question, set "foundInLecture": false, explain politely in Arabic that this point was not covered in the lecture, and return an empty "citations" array.
+3. Return up to 4 exact "citations" pointing to the supporting ${unitLabel} number (1..${maxSlide}) and startSec (integer seconds from the transcript markers like "@ mm:ss | Xs", or 0 if only in slide text).
+4. Keep each citation "label" very short in Arabic (3 to 8 words describing what is explained there).
+5. Return valid JSON matching the schema.`;
+
+  const prompt = [
+    `Lecture Title: ${params.lectureTitle}`,
+    slidesBlock ? `\n--- SLIDES / SUMMARIES ---\n${slidesBlock}` : '',
+    transcriptBlock ? `\n--- TRANSCRIPT ---\n${transcriptBlock}` : '',
+    historyBlock ? `\n--- RECENT CONVERSATION ---\n${historyBlock}` : '',
+    `\nStudent Question: ${params.question.trim()}`,
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  const raw = await withRetry(
+    async (model) => {
+      const interaction = await ai.interactions.create({
+        model,
+        system_instruction: systemInstruction,
+        input: prompt,
+        generation_config: { thinking_level: 'low' },
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: LECTURE_QA_SCHEMA,
+        },
+        store: false,
+      });
+      return String(interaction.output_text || '').trim();
+    },
+    3,
+    40000,
+    MODEL_POOL
+  );
+
+  let parsed: {
+    answer?: string;
+    foundInLecture?: boolean;
+    citations?: { slide?: number; startSec?: number; label?: string }[];
+  };
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    const start = raw.indexOf('{');
+    const end = raw.lastIndexOf('}');
+    if (start >= 0 && end > start) {
+      parsed = JSON.parse(raw.slice(start, end + 1));
+    } else {
+      throw new Error('تعذّر قراءة رد الذكاء الاصطناعي، جرّب تسأل تاني.');
+    }
+  }
+
+  const cleanCitations = Array.isArray(parsed.citations)
+    ? parsed.citations
+        .map((c) => {
+          const slide = Math.min(maxSlide, Math.max(1, Math.round(Number(c?.slide || 1))));
+          const rawSec = Number(c?.startSec || 0);
+          const startSec = Number.isFinite(rawSec) && rawSec >= 0 ? Math.round(rawSec) : 0;
+          const label = String(c?.label || `${unitLabel} ${slide}`).trim().slice(0, 90);
+          return { slide, startSec, label };
+        })
+        .slice(0, 4)
+    : [];
+
+  return {
+    answer:
+      String(parsed.answer || '').trim() ||
+      'ما لقيتش إجابة واضحة للسؤال ده داخل المحاضرة.',
+    citations: cleanCitations,
+    foundInLecture: parsed.foundInLecture !== false,
+  };
+}
+
+const COURSE_QA_SCHEMA = {
+  type: 'object',
+  properties: {
+    answer: {
+      type: 'string',
+      description:
+        'Clear, well-structured Arabic answer synthesized strictly from the provided course lectures, naming which lecture(s) support each point when helpful, preserving English technical terms in Latin script.',
+    },
+    foundInCourse: {
+      type: 'boolean',
+      description:
+        'True only if the provided course lectures directly address the question.',
+    },
+    citations: {
+      type: 'array',
+      description: 'Up to 6 exact references across the course lectures supporting the answer.',
+      items: {
+        type: 'object',
+        properties: {
+          lectureRef: {
+            type: 'integer',
+            description: 'The numeric lecture index from [L1], [L2], ... (1-based).',
+          },
+          slide: { type: 'integer' },
+          startSec: { type: 'number' },
+          label: { type: 'string' },
+        },
+        required: ['lectureRef', 'slide', 'startSec', 'label'],
+      },
+    },
+  },
+  required: ['answer', 'foundInCourse', 'citations'],
+};
+
+export interface CourseQaLectureInput {
+  id: string;
+  title: string;
+  sectionMode: SectionMode;
+  slideCount: number;
+  hasAudio: boolean;
+  overview?: string;
+  segments: AnalyzedSegment[];
+  slideSummaries: SlideSummary[];
+  slideTexts: string[];
+}
+
+function normalizeSearchText(input: string): string {
+  return String(input || '')
+    .toLowerCase()
+    .replace(/[\u064B-\u065F\u0670\u0640]/g, '')
+    .replace(/[أإآٱ]/g, 'ا')
+    .replace(/ة/g, 'ه')
+    .replace(/ى/g, 'ي')
+    .replace(/ؤ/g, 'و')
+    .replace(/ئ/g, 'ي');
+}
+
+function extractQueryTokens(question: string): string[] {
+  const stopWords = new Set([
+    'في',
+    'من',
+    'على',
+    'الي',
+    'إلى',
+    'عن',
+    'هو',
+    'هي',
+    'هم',
+    'دي',
+    'ده',
+    'ايه',
+    'ما',
+    'ماذا',
+    'كيف',
+    'ازاي',
+    'ليه',
+    'متي',
+    'فين',
+    'هل',
+    'او',
+    'و',
+    'مع',
+    'بين',
+    'كل',
+    'بكل',
+    'الماده',
+    'المحاضره',
+    'المحاضرات',
+    'الشرح',
+    'الدكتور',
+    'the',
+    'and',
+    'for',
+    'with',
+    'what',
+    'how',
+    'why',
+    'are',
+    'from',
+  ]);
+  const raw = normalizeSearchText(question)
+    .replace(/[^\p{L}\p{N}\s]+/gu, ' ')
+    .split(/\s+/)
+    .filter((w) => w.length >= 2);
+  const tokens = new Set<string>();
+  for (const w of raw) {
+    if (stopWords.has(w)) continue;
+    tokens.add(w);
+    if (w.startsWith('ال') && w.length >= 5) {
+      const stripped = w.slice(2);
+      if (!stopWords.has(stripped)) tokens.add(stripped);
+    }
+    if (tokens.size >= 16) break;
+  }
+  return [...tokens];
+}
+
+function scoreNormalizedMatch(text: string, tokens: string[]): number {
+  if (!tokens.length || !text) return 0;
+  const hay = normalizeSearchText(text);
+  let score = 0;
+  for (const t of tokens) {
+    if (hay.includes(t)) score += t.length >= 4 ? 2.5 : 1;
+  }
+  return score;
+}
+
+export async function answerCourseQuestion(params: {
+  courseName: string;
+  question: string;
+  lectures: CourseQaLectureInput[];
+  history?: { role: 'user' | 'assistant'; text: string }[];
+}): Promise<{
+  answer: string;
+  citations: {
+    lectureId: string;
+    lectureTitle: string;
+    slide: number;
+    startSec: number;
+    label: string;
+    sectionMode: SectionMode;
+    hasAudio: boolean;
+  }[];
+  foundInCourse: boolean;
+  searchedLectures: number;
+}> {
+  const ai = getClient();
+  const lectures = params.lectures.slice(0, 40);
+  if (!lectures.length) {
+    return {
+      answer: 'لسه مفيش محاضرات جاهزة في المادة دي عشان أجاوب منها.',
+      citations: [],
+      foundInCourse: false,
+      searchedLectures: 0,
+    };
+  }
+
+  const qTokens = extractQueryTokens(params.question);
+  const courseMapLines: string[] = [];
+  const slideEntries: {
+    lecIdx: number;
+    slide: number;
+    score: number;
+    block: string;
+  }[] = [];
+  const segEntries: {
+    lecIdx: number;
+    idx: number;
+    slide: number;
+    startSec: number;
+    score: number;
+    line: string;
+  }[] = [];
+
+  for (let i = 0; i < lectures.length; i++) {
+    const lec = lectures[i];
+    const ref = i + 1;
+    const unitLabel = lec.sectionMode === 'topics' ? 'محور' : 'سلايد';
+    const maxSlide = Math.max(1, lec.slideCount || lec.slideTexts.length || 1);
+    const cleanOverview = String(lec.overview || '').replace(/\s+/g, ' ').trim();
+    const titleScoreBoost = scoreNormalizedMatch(lec.title, qTokens) > 0 ? 1.5 : 0;
+
+    courseMapLines.push(
+      `[L${ref}] ${lec.title} (${maxSlide} ${unitLabel})${
+        cleanOverview ? ` — ${cleanOverview.slice(0, 200)}` : ''
+      }`
+    );
+
+    const totalSlides = Math.min(
+      200,
+      Math.max(lec.slideSummaries.length, lec.slideTexts.length, maxSlide)
+    );
+    for (let s = 1; s <= totalSlides; s++) {
+      const sum = lec.slideSummaries.find((x) => Number(x.slide) === s);
+      const rawTxt = String(lec.slideTexts[s - 1] || '').replace(/\s+/g, ' ').trim();
+      const parts: string[] = [];
+      if (sum?.title) parts.push(`Title: ${sum.title}`);
+      if (sum?.takeaway) parts.push(`Summary: ${sum.takeaway}`);
+      if (sum?.bullets?.length) parts.push(`Points: ${sum.bullets.slice(0, 3).join(' | ')}`);
+      if (sum?.examTip) parts.push(`ExamTip: ${sum.examTip}`);
+      if (rawTxt && !sum?.bullets?.length) parts.push(`Text: ${rawTxt.slice(0, 220)}`);
+      else if (rawTxt) parts.push(`Text: ${rawTxt.slice(0, 120)}`);
+      if (!parts.length) continue;
+      const block = `[L${ref} | ${unitLabel} ${s}] ${parts.join(' — ').slice(0, 420)}`;
+      const score =
+        scoreNormalizedMatch(block, qTokens) +
+        titleScoreBoost +
+        (sum?.examTip ? 0.6 : 0);
+      slideEntries.push({ lecIdx: i, slide: s, score, block });
+    }
+
+    const validSegs = (lec.segments || []).filter(
+      (seg) => seg && seg.text && seg.text.trim().length > 0
+    );
+    for (let j = 0; j < validSegs.length; j++) {
+      const seg = validSegs[j];
+      const s = Math.min(maxSlide, Math.max(1, Number(seg.slide || 1)));
+      const t = Math.max(0, Number(seg.start || 0));
+      const line = `[L${ref} | ${unitLabel} ${s} @ ${formatTimestampForPrompt(t)} | ${Math.round(t)}s${
+        seg.important ? ' | IMPORTANT' : ''
+      }] ${seg.text.trim().slice(0, 240)}`;
+      const score =
+        scoreNormalizedMatch(seg.text, qTokens) +
+        titleScoreBoost +
+        (seg.important ? 0.8 : 0);
+      segEntries.push({ lecIdx: i, idx: j, slide: s, startSec: t, score, line });
+    }
+  }
+
+  // Pick slides with both relevance AND cross-lecture coverage.
+  let slideBudget = 14000;
+  const pickedSlideKeys = new Set<string>();
+  const pickedSlides: typeof slideEntries = [];
+  const slideKey = (e: (typeof slideEntries)[number]) => `${e.lecIdx}:${e.slide}`;
+
+  // Pass 1: top 2 slides per lecture so broad questions see every lecture.
+  for (let i = 0; i < lectures.length; i++) {
+    const lecSlides = slideEntries
+      .filter((e) => e.lecIdx === i)
+      .sort((a, b) => b.score - a.score || a.slide - b.slide)
+      .slice(0, 2);
+    for (const e of lecSlides) {
+      if (slideBudget - e.block.length < 0 && pickedSlides.length > 0) continue;
+      const k = slideKey(e);
+      if (pickedSlideKeys.has(k)) continue;
+      pickedSlideKeys.add(k);
+      pickedSlides.push(e);
+      slideBudget -= e.block.length;
+    }
+  }
+
+  // Pass 2: highest scoring slides across the entire course.
+  const sortedSlides = [...slideEntries].sort(
+    (a, b) => b.score - a.score || a.lecIdx - b.lecIdx || a.slide - b.slide
+  );
+  for (const e of sortedSlides) {
+    if (e.score <= 0 && pickedSlides.length >= Math.min(20, slideEntries.length)) break;
+    const k = slideKey(e);
+    if (pickedSlideKeys.has(k)) continue;
+    if (slideBudget - e.block.length < 0) break;
+    pickedSlideKeys.add(k);
+    pickedSlides.push(e);
+    slideBudget -= e.block.length;
+  }
+  pickedSlides.sort((a, b) => a.lecIdx - b.lecIdx || a.slide - b.slide);
+  const slidesBlock = pickedSlides.map((e) => e.block).join('\n');
+
+  // Pick transcript segments with both relevance AND cross-lecture coverage.
+  let segBudget = 20000;
+  const pickedSegKeys = new Set<string>();
+  const pickedSegs: typeof segEntries = [];
+  const segKey = (e: (typeof segEntries)[number]) => `${e.lecIdx}:${e.idx}`;
+
+  // Pass 1: up to 3 top/important segments per lecture.
+  for (let i = 0; i < lectures.length; i++) {
+    const lecSegs = segEntries
+      .filter((e) => e.lecIdx === i)
+      .sort((a, b) => b.score - a.score || a.idx - b.idx)
+      .slice(0, 3);
+    for (const e of lecSegs) {
+      if (segBudget - e.line.length < 0 && pickedSegs.length > 0) continue;
+      const k = segKey(e);
+      if (pickedSegKeys.has(k)) continue;
+      pickedSegKeys.add(k);
+      pickedSegs.push(e);
+      segBudget -= e.line.length;
+    }
+  }
+
+  // Pass 2: globally highest scoring transcript segments across all lectures.
+  const sortedSegs = [...segEntries].sort(
+    (a, b) => b.score - a.score || a.lecIdx - b.lecIdx || a.idx - b.idx
+  );
+  for (const e of sortedSegs) {
+    if (e.score <= 0.8 && pickedSegs.length >= Math.min(45, segEntries.length)) break;
+    const k = segKey(e);
+    if (pickedSegKeys.has(k)) continue;
+    if (segBudget - e.line.length < 0) break;
+    pickedSegKeys.add(k);
+    pickedSegs.push(e);
+    segBudget -= e.line.length;
+  }
+  pickedSegs.sort((a, b) => a.lecIdx - b.lecIdx || a.idx - b.idx);
+  const transcriptBlock = pickedSegs.map((e) => e.line).join('\n');
+
+  const historyBlock = (params.history || [])
+    .slice(-4)
+    .map((h) => `${h.role === 'user' ? 'Student' : 'Tutor'}: ${String(h.text || '').slice(0, 360)}`)
+    .join('\n');
+
+  const systemInstruction = `You are a helpful Egyptian Arabic university tutor answering a student's question across an ENTIRE course using STRICTLY the provided lectures (overviews, slide summaries, slide text, and transcripts).
+Rules:
+1. Answer clearly and concisely in Egyptian/simple Arabic while keeping English technical terms, acronyms, and formulas in Latin letters.
+2. Combine evidence from ALL relevant lectures in the course when the question spans multiple lectures (comparisons, exam prep, recurring definitions, course overview). Mention the lecture title or [L#] naturally when useful.
+3. NEVER invent information that is not in the provided lectures. If none of the lectures cover the question, set "foundInCourse": false, explain politely in Arabic that this point was not covered in the course lectures, and return an empty "citations" array.
+4. Return up to 6 exact "citations" with:
+   - "lectureRef": integer lecture number from [L1]..[L${lectures.length}]
+   - "slide": integer slide/topic number inside that lecture
+   - "startSec": integer seconds from the transcript markers like "@ mm:ss | Xs" (or 0 if only from slide text/summary)
+   - "label": short Arabic label (3 to 8 words describing what is explained there).
+5. Return valid JSON matching the schema.`;
+
+  const prompt = [
+    `Course: ${params.courseName} (${lectures.length} lectures)`,
+    `\n--- COURSE LECTURE MAP ---\n${courseMapLines.join('\n')}`,
+    slidesBlock ? `\n--- SLIDES / SUMMARIES ---\n${slidesBlock}` : '',
+    transcriptBlock ? `\n--- TRANSCRIPT EXCERPTS ---\n${transcriptBlock}` : '',
+    historyBlock ? `\n--- RECENT CONVERSATION ---\n${historyBlock}` : '',
+    `\nStudent Question: ${params.question.trim()}`,
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  const raw = await withRetry(
+    async (model) => {
+      const interaction = await ai.interactions.create({
+        model,
+        system_instruction: systemInstruction,
+        input: prompt,
+        generation_config: { thinking_level: 'low' },
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: COURSE_QA_SCHEMA,
+        },
+        store: false,
+      });
+      return String(interaction.output_text || '').trim();
+    },
+    3,
+    45000,
+    MODEL_POOL
+  );
+
+  let parsed: {
+    answer?: string;
+    foundInCourse?: boolean;
+    citations?: { lectureRef?: number; slide?: number; startSec?: number; label?: string }[];
+  };
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    const start = raw.indexOf('{');
+    const end = raw.lastIndexOf('}');
+    if (start >= 0 && end > start) {
+      parsed = JSON.parse(raw.slice(start, end + 1));
+    } else {
+      throw new Error('تعذّر قراءة رد الذكاء الاصطناعي، جرّب تسأل تاني.');
+    }
+  }
+
+  const seenCitationKeys = new Set<string>();
+  const cleanCitations = Array.isArray(parsed.citations)
+    ? parsed.citations
+        .map((c) => {
+          const refNum = Math.round(Number(c?.lectureRef || 0));
+          const lec = lectures[refNum - 1];
+          if (!lec) return null;
+          const maxSlide = Math.max(1, lec.slideCount || lec.slideTexts.length || 1);
+          const slide = Math.min(maxSlide, Math.max(1, Math.round(Number(c?.slide || 1))));
+          const rawSec = Number(c?.startSec || 0);
+          const startSec = Number.isFinite(rawSec) && rawSec >= 0 ? Math.round(rawSec) : 0;
+          const unitLabel = lec.sectionMode === 'topics' ? 'محور' : 'سلايد';
+          const label = String(c?.label || `${unitLabel} ${slide}`).trim().slice(0, 90);
+          const key = `${lec.id}:${slide}:${Math.floor(startSec / 15)}`;
+          if (seenCitationKeys.has(key)) return null;
+          seenCitationKeys.add(key);
+          return {
+            lectureId: lec.id,
+            lectureTitle: lec.title,
+            slide,
+            startSec,
+            label,
+            sectionMode: lec.sectionMode,
+            hasAudio: lec.hasAudio,
+          };
+        })
+        .filter((x): x is NonNullable<typeof x> => Boolean(x))
+        .slice(0, 6)
+    : [];
+
+  return {
+    answer:
+      String(parsed.answer || '').trim() ||
+      'ما لقيتش إجابة واضحة للسؤال ده داخل محاضرات المادة.',
+    citations: cleanCitations,
+    foundInCourse: parsed.foundInCourse !== false,
+    searchedLectures: lectures.length,
+  };
+}
+
+
 
 

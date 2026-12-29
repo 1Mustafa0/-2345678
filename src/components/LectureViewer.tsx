@@ -22,6 +22,7 @@ import {
   Link2,
   ListChecks,
   Loader2,
+  MessageSquareText,
   PanelLeft,
   Pencil,
   PencilLine,
@@ -102,10 +103,13 @@ import type {
   AnalyzedSegment,
   ExtractionQuality,
   LectureDetail,
+  LectureQaHistoryTurn,
+  LectureQaResponse,
   LectureResult,
   SlideSummary,
   StudyKit,
 } from '../types/lecture';
+import { AskLecturePanel } from './AskLecturePanel';
 import { AudioTimelineBar } from './AudioTimelineBar';
 import { PptSlideView } from './PptSlideView';
 import { QualityBadgeBar } from './QualityBadgeBar';
@@ -180,7 +184,7 @@ export function LectureViewer({
   const [searchQuery, setSearchQuery] = useState('');
   const [searchCursor, setSearchCursor] = useState(0);
   const [activeTopPanel, setActiveTopPanel] = useState<
-    'quality' | 'overview' | 'studykit' | 'points' | null
+    'quality' | 'overview' | 'studykit' | 'points' | 'ask' | null
   >(null);
   const [tocOpen, setTocOpen] = useState(true);
   const [mobileToolsOpen, setMobileToolsOpen] = useState(false);
@@ -265,6 +269,7 @@ export function LectureViewer({
   const driveSlidesAutoDownloadAttemptedRef = useRef<string | null>(null);
   const driveSlidesObjectUrlRef = useRef<string | null>(null);
   const attachSlidesInputRef = useRef<HTMLInputElement | null>(null);
+  const pendingSlidesBlobRef = useRef<{ blob: Blob; name: string } | null>(null);
   const [verifiedDriveMap, setVerifiedDriveMap] = useState<Record<string, boolean>>({});
   const verifiedDriveCheckedRef = useRef<Set<string>>(new Set());
   const [driveAuthExpiredKind, setDriveAuthExpiredKind] = useState<'audio' | 'slides' | 'both' | null>(null);
@@ -286,6 +291,9 @@ export function LectureViewer({
   const cloudMetaLoadedRef = useRef<string | null>(null);
   const slideOverridesSafeRef = useRef<boolean>(false);
   const importantOverridesSafeRef = useRef<boolean>(false);
+  const [liveNowMs, setLiveNowMs] = useState<number>(() => Date.now());
+  const [showTimingReport, setShowTimingReport] = useState(false);
+  const [timingCopied, setTimingCopied] = useState(false);
   const hasAudio = lecture?.result?.hasAudio !== false && lecture?.hasAudio !== false;
   const hasSlides = lecture?.result?.hasSlides !== false && lecture?.hasSlides !== false;
   const slidesSourceType = lecture?.result?.slidesSourceType || lecture?.slidesSourceType || 'pdf';
@@ -374,11 +382,36 @@ export function LectureViewer({
       const data = (await res.json()) as LectureDetail;
       setReconnecting(false);
       setNotFound(false);
-      setLecture(data);
+      setLecture((prev) => {
+        if (!prev || prev.id !== data.id) return data;
+        const mergedResult =
+          data.result && prev.result?.slideNotes && !data.result.slideNotes
+            ? { ...data.result, slideNotes: prev.result.slideNotes }
+            : data.result && prev.result?.slideNotes && data.result.slideNotes
+            ? { ...data.result, slideNotes: { ...data.result.slideNotes, ...prev.result.slideNotes } }
+            : data.result;
+        return {
+          ...data,
+          ...(mergedResult ? { result: mergedResult } : {}),
+          ...(prev.driveAudioFileId && !data.driveAudioFileId
+            ? { driveAudioFileId: prev.driveAudioFileId }
+            : {}),
+          ...(prev.driveAudioName && !data.driveAudioName
+            ? { driveAudioName: prev.driveAudioName }
+            : {}),
+          ...(prev.driveSlidesFileId && !data.driveSlidesFileId
+            ? { driveSlidesFileId: prev.driveSlidesFileId }
+            : {}),
+          ...(prev.driveSlidesName && !data.driveSlidesName
+            ? { driveSlidesName: prev.driveSlidesName }
+            : {}),
+          ...(prev.shareId && !data.shareId ? { shareId: prev.shareId } : {}),
+        };
+      });
       document.title = `${data.title} · ملخص المحاضرات`;
       // Auto-sync finished lecture (metadata + summaries + sourceText + full transcript chunks + studyKit + notes)
-      // Re-run whenever content counts change so later-generated parts never stay unsaved.
-      const syncSignature = `${data.id}:done:${data.result?.segments?.length || 0}:${data.result?.slideSummaries?.length || 0}:${data.result?.studyKit ? (data.result.studyKit.quiz?.length || 0) + (data.result.studyKit.flashcards?.length || 0) : 0}`;
+      // Re-run whenever content counts or summariesStatus change so later-generated parts never stay unsaved.
+      const syncSignature = `${data.id}:done:${data.summariesStatus || 'done'}:${data.result?.segments?.length || 0}:${data.result?.slideSummaries?.length || 0}:${data.result?.studyKit ? (data.result.studyKit.quiz?.length || 0) + (data.result.studyKit.flashcards?.length || 0) : 0}`;
       if (
         user?.uid &&
         data.status === 'done' &&
@@ -476,6 +509,7 @@ export function LectureViewer({
     setDriveSlidesSyncState('idle');
     setDriveSlidesProgress(0);
     setDriveSlidesError('');
+    pendingSlidesBlobRef.current = null;
     audioRetriedRef.current = false;
     pendingSeekRef.current = null;
     pendingAutoPlayRef.current = false;
@@ -884,10 +918,21 @@ export function LectureViewer({
 
   useEffect(() => {
     if (notFound) return;
-    if (!reconnecting && (!lecture || lecture.status !== 'processing')) return;
-    const timer = window.setTimeout(fetchLecture, reconnecting ? 3000 : 2500);
+    const isSummariesBg = lecture?.status === 'done' && lecture.summariesStatus === 'generating';
+    if (!reconnecting && !isSummariesBg && (!lecture || lecture.status !== 'processing')) return;
+    const timer = window.setTimeout(fetchLecture, reconnecting ? 3000 : isSummariesBg ? 3000 : 2500);
     return () => window.clearTimeout(timer);
   }, [lecture, reconnecting, notFound, fetchLecture]);
+
+  useEffect(() => {
+    const isActive =
+      lecture?.status === 'processing' ||
+      (lecture?.status === 'done' && lecture.summariesStatus === 'generating');
+    if (!isActive) return;
+    setLiveNowMs(Date.now());
+    const id = window.setInterval(() => setLiveNowMs(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, [lecture?.status, lecture?.summariesStatus]);
 
   // Cache server slides.pdf OR auto-pack PPTX rendered slide images into a PDF in local IndexedDB
   // automatically right after extraction finishes so slides survive server restarts without Drive.
@@ -934,9 +979,10 @@ export function LectureViewer({
     serverRenderedSlideAssets,
   ]);
 
-  // Fallback to IndexedDB cached slides PDF when lecture is cloud-only (supports both PDF and PPTX).
+  // Load IndexedDB cached slides PDF when lecture is cloud-only, PPTX/video, or server PDF failed.
   useEffect(() => {
-    if (!lecture || lecture.status !== 'done' || !hasSlides || !isCloudOnly) return;
+    if (!lecture || lecture.status !== 'done' || !hasSlides) return;
+    if (!isCloudOnly && !isPptSlides && !pdfLoadError) return;
     let active = true;
     let objectUrl: string | null = null;
     getLocalSlides(lecture.id).then((rec) => {
@@ -950,10 +996,10 @@ export function LectureViewer({
       active = false;
       if (objectUrl) URL.revokeObjectURL(objectUrl);
     };
-  }, [lecture?.id, lecture?.status, hasSlides, isCloudOnly]);
+  }, [lecture?.id, lecture?.status, hasSlides, isCloudOnly, isPptSlides, pdfLoadError]);
 
   const handleSaveSlidesToDrive = useCallback(
-    async (opts?: { silent?: boolean; blobOverride?: Blob; tokenOverride?: string }) => {
+    async (opts?: { silent?: boolean; blobOverride?: Blob; originalNameOverride?: string; tokenOverride?: string }) => {
       if (!lecture || !user?.uid || !hasSlides) return;
       if (driveSlidesSyncState !== 'idle') return;
       setDriveSlidesError('');
@@ -962,6 +1008,7 @@ export function LectureViewer({
         if (!token) {
           if (opts?.silent) return;
           token = await connectGoogleDrive(user.email);
+          setDriveConnected(hasDriveAccessToken(user.uid));
         }
         setDriveSlidesSyncState('uploading');
         setDriveSlidesProgress(5);
@@ -1005,6 +1052,7 @@ export function LectureViewer({
           lectureId: lecture.id,
           title: lecture.title || 'slides',
           blob: pdfBlob,
+          originalName: opts?.originalNameOverride,
           token,
           lectureStub: {
             id: lecture.id,
@@ -1023,6 +1071,7 @@ export function LectureViewer({
             ),
         });
 
+        pendingSlidesBlobRef.current = null;
         verifiedDriveCheckedRef.current.add(uploaded.fileId);
         setVerifiedDriveMap((prev) => ({ ...prev, [uploaded.fileId]: true }));
         setLecture((prev) =>
@@ -1036,7 +1085,7 @@ export function LectureViewer({
         );
         setDriveAuthExpiredKind((cur) => (cur === 'both' ? 'audio' : cur === 'slides' ? null : cur));
         if (!opts?.silent) {
-          flashToast('تم حفظ صور السلايدات في Google Drive والتأكد منها في Firestore');
+          flashToast('تم حفظ السلايدات في Google Drive والتأكد منها في Firestore');
         }
       } catch (err) {
         const code = (err as { code?: string })?.code || '';
@@ -1074,20 +1123,24 @@ export function LectureViewer({
   );
 
   const handleLoadSlidesFromDrive = useCallback(
-    async (opts?: { silent?: boolean }) => {
+    async (opts?: { silent?: boolean; tokenOverride?: string }) => {
       if (!lecture?.driveSlidesFileId || !user?.uid) return;
       if (driveSlidesSyncState !== 'idle') return;
       setDriveSlidesError('');
       try {
-        let token = getDriveAccessToken(user.uid);
+        let token = opts?.tokenOverride || getDriveAccessToken(user.uid);
         if (!token) {
           if (opts?.silent) return;
           token = await connectGoogleDrive(user.email);
+          setDriveConnected(hasDriveAccessToken(user.uid));
         }
         setDriveSlidesSyncState('downloading');
         setDriveSlidesProgress(30);
         const blob = await downloadSlidesFromDrive(lecture.driveSlidesFileId, user.uid, token);
         setDriveSlidesProgress(85);
+        verifiedDriveCheckedRef.current.add(lecture.driveSlidesFileId);
+        setVerifiedDriveMap((prev) => ({ ...prev, [lecture.driveSlidesFileId!]: true }));
+        setDriveAuthExpiredKind((cur) => (cur === 'both' ? 'audio' : cur === 'slides' ? null : cur));
         const driveFileName = lecture.driveSlidesName || `${lecture.title || 'slides'}.pdf`;
         const isPptBlob =
           isPptxFilename(driveFileName) ||
@@ -1114,21 +1167,31 @@ export function LectureViewer({
         const objectUrl = URL.createObjectURL(blob);
         driveSlidesObjectUrlRef.current = objectUrl;
         setLocalSlidesUrl(objectUrl);
+        setPdfLoadError(false);
         if (!opts?.silent) {
           flashToast('تم تحميل السلايدات من Google Drive');
         }
       } catch (err) {
         const code = (err as { code?: string })?.code || '';
-        if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+        const errMsg = err instanceof Error ? err.message : '';
+        if (err instanceof DriveAuthError) {
+          setDriveConnected(false);
+          setDriveAuthExpiredKind((cur) => (cur === 'audio' || cur === 'both' ? 'both' : 'slides'));
+          setDriveSlidesError('انتهى تصريح Google Drive — اربط Drive لعرض السلايدات.');
+        } else if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
           // User dismissed popup
         } else if (code === 'auth/popup-blocked') {
           if (!opts?.silent) {
             setDriveSlidesError('المتصفح منع نافذة Google Drive — اسمح بالنوافذ المنبثقة وجرب تاني.');
           }
-        } else if (!opts?.silent || !(err instanceof DriveAuthError)) {
-          setDriveSlidesError(
-            err instanceof Error ? err.message : 'تعذّر تحميل السلايدات من Google Drive.'
-          );
+        } else {
+          if (lecture.driveSlidesFileId && /مش موجود في Google Drive|اتمسح/i.test(errMsg)) {
+            verifiedDriveCheckedRef.current.add(lecture.driveSlidesFileId);
+            setVerifiedDriveMap((prev) => ({ ...prev, [lecture.driveSlidesFileId!]: false }));
+          }
+          if (!opts?.silent) {
+            setDriveSlidesError(errMsg || 'تعذّر تحميل السلايدات من Google Drive.');
+          }
         }
       } finally {
         setDriveSlidesSyncState('idle');
@@ -1154,9 +1217,24 @@ export function LectureViewer({
         const objectUrl = URL.createObjectURL(file);
         driveSlidesObjectUrlRef.current = objectUrl;
         setLocalSlidesUrl(objectUrl);
-        flashToast('تم إرفاق السلايدات وحفظها محلياً');
-        if (user?.uid && hasDriveAccessToken(user.uid)) {
-          handleSaveSlidesToDrive({ silent: true, blobOverride: file }).catch(() => {});
+        setPdfLoadError(false);
+        if (user?.uid) {
+          if (getDriveAccessToken(user.uid)) {
+            handleSaveSlidesToDrive({
+              silent: false,
+              blobOverride: file,
+              originalNameOverride: file.name,
+            }).catch(() => {});
+          } else {
+            pendingSlidesBlobRef.current = { blob: file, name: file.name };
+            setDriveAuthExpiredKind((cur) => (cur === 'audio' || cur === 'both' ? 'both' : 'slides'));
+            setDriveSlidesError(
+              'السلايدات معروضة حالياً على جهازك فقط — اربط Google Drive لحفظها في حسابك قبل إغلاق الصفحة.'
+            );
+            flashToast('تم عرض السلايدات مؤقتاً — اربط Drive لحفظها نهائياً');
+          }
+        } else {
+          flashToast('تم إرفاق السلايدات وحفظها محلياً');
         }
       } catch {
         setDriveSlidesError('تعذّر قراءة ملف السلايدات المرفق.');
@@ -1256,17 +1334,24 @@ export function LectureViewer({
   // Never pass a .pptx backup to pdf.js.
   useEffect(() => {
     if (!lecture || lecture.status !== 'done' || !hasSlides) return;
+    if (!isCloudOnly && !isPptSlides && pdfLoadError && !localSlidesUrl) return;
     if (!isCloudOnly && isPptSlides && !localSlidesUrl) return;
     if (isCloudOnly && driveIsPptxBackup && !localSlidesUrl) return;
-    const pdfUrl = isCloudOnly || isPptSlides ? localSlidesUrl : signedFileUrl('slides.pdf');
-    if (!pdfUrl) return;
+    const primaryUrl = isCloudOnly || isPptSlides
+      ? localSlidesUrl
+      : pdfLoadError && localSlidesUrl
+      ? localSlidesUrl
+      : signedFileUrl('slides.pdf');
+    if (!primaryUrl) return;
     let active = true;
     let cleanupPdf: (() => Promise<void>) | null = null;
-    setPdfLoadError(false);
+    if (!pdfLoadError || primaryUrl === localSlidesUrl) {
+      setPdfLoadError(false);
+    }
     const loadUrl =
-      pdfRetryKey > 0 && !pdfUrl.startsWith('blob:')
-        ? `${pdfUrl}${pdfUrl.includes('?') ? '&' : '?'}r=${pdfRetryKey}`
-        : pdfUrl;
+      pdfRetryKey > 0 && !primaryUrl.startsWith('blob:')
+        ? `${primaryUrl}${primaryUrl.includes('?') ? '&' : '?'}r=${pdfRetryKey}`
+        : primaryUrl;
     loadPdfDocument(loadUrl)
       .then(({ pdf, destroy }) => {
         if (!active) {
@@ -1293,6 +1378,7 @@ export function LectureViewer({
     localSlidesUrl,
     signedFileUrl,
     pdfRetryKey,
+    pdfLoadError,
   ]);
 
   const audioDriveStatus = resolveStrictFileStatus({
@@ -1318,6 +1404,16 @@ export function LectureViewer({
         ? 'failed'
         : undefined,
   });
+
+  const needsDriveConnectForSlides = Boolean(
+    hasSlides &&
+      lecture?.driveSlidesFileId &&
+      !pdfDoc &&
+      !localSlidesUrl &&
+      !driveIsPptxBackup &&
+      slidesDriveStatus !== 'failed' &&
+      (!driveConnected || driveAuthExpiredKind === 'slides' || driveAuthExpiredKind === 'both')
+  );
 
   const slidePdfStatus: 'loading' | 'ready' | 'error' | 'missing' = pdfDoc
     ? 'ready'
@@ -2462,6 +2558,56 @@ export function LectureViewer({
     }
   }
 
+  async function handleAskLecture(
+    question: string,
+    history: LectureQaHistoryTurn[]
+  ): Promise<LectureQaResponse> {
+    const authHdr = await getIdTokenHeader();
+    const res = await fetch(`/api/lectures/${encodeURIComponent(lectureId)}/ask`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...authHdr },
+      body: JSON.stringify({
+        question,
+        history,
+        ...(lecture?.fromCloud && lecture.result
+          ? {
+              context: {
+                title: lecture.title,
+                sectionMode: lecture.result.sectionMode || lecture.sectionMode || 'slides',
+                slideCount: lecture.result.slideCount || lecture.slideCount || 1,
+                segments: lecture.result.segments || [],
+                slideSummaries: lecture.result.slideSummaries || [],
+                slideTexts: (lecture.result.slideAssets || []).map((a) => a.text || ''),
+              },
+            }
+          : {}),
+      }),
+    });
+    const body = (await res.json().catch(() => ({}))) as Partial<LectureQaResponse> & {
+      error?: string;
+    };
+    if (!res.ok) {
+      throw new Error(body.error || 'تعذّر الوصول للإجابة حالياً، جرّب تاني.');
+    }
+    return {
+      answer: body.answer || 'ما لقيتش إجابة واضحة للسؤال ده داخل المحاضرة.',
+      citations: Array.isArray(body.citations) ? body.citations : [],
+      foundInLecture: body.foundInLecture !== false,
+    };
+  }
+
+  function handleJumpToCitation(targetSlide: number, startSec: number) {
+    const safeSlide = Math.min(Math.max(1, targetSlide), slideCount);
+    if (hasAudioFile && startSec > 0) {
+      const nearestIdx = segments.findIndex(
+        (s) => s.slide === safeSlide && Math.abs(s.start - startSec) <= 12
+      );
+      seekTo(startSec, nearestIdx >= 0 ? nearestIdx : undefined, safeSlide);
+    } else {
+      jumpToSlide(safeSlide);
+    }
+  }
+
   async function handleRetry() {
     setRetrying(true);
     setRetryError('');
@@ -3385,43 +3531,44 @@ export function LectureViewer({
         </div>
       )}
 
-      {lecture?.status === 'processing' && (
-        <div className="rounded-2xl border border-slate-200 bg-white p-5 sm:p-6 dark:border-slate-800 dark:bg-slate-900">
-          <div className="mb-3 flex items-center gap-2 text-base font-bold text-slate-900 dark:text-slate-100">
-            <Loader2 className="h-5 w-5 shrink-0 animate-spin text-indigo-600 dark:text-indigo-400" />
-            <span className="min-w-0 truncate">{lecture.stage || 'بيتعالج'}…</span>
-            <span className="font-num mr-auto text-sm font-semibold text-indigo-600 dark:text-indigo-400">
-              {lecture.progress || 2}%
-            </span>
+      {lecture?.status === 'processing' && (() => {
+        const startedMs = lecture.startedAt ? Date.parse(lecture.startedAt) : NaN;
+        const liveElapsedSec = Number.isFinite(startedMs)
+          ? Math.max(0, Math.floor((liveNowMs - startedMs) / 1000))
+          : Math.max(0, lecture.elapsedSec || 0);
+        return (
+          <div className="rounded-2xl border border-slate-200 bg-white p-5 sm:p-6 dark:border-slate-800 dark:bg-slate-900">
+            <div className="mb-3 flex items-center gap-2 text-base font-bold text-slate-900 dark:text-slate-100">
+              <Loader2 className="h-5 w-5 shrink-0 animate-spin text-indigo-600 dark:text-indigo-400" />
+              <span className="min-w-0 truncate">{lecture.stage || 'بيتعالج'}…</span>
+              <span className="font-num mr-auto text-sm font-semibold text-indigo-600 dark:text-indigo-400">
+                {lecture.progress || 2}%
+              </span>
+            </div>
+            <div className="h-2 overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800">
+              <div
+                className="h-full bg-indigo-600 transition-all duration-500"
+                style={{ width: `${lecture.progress || 2}%` }}
+              />
+            </div>
+            <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-300">
+              <span>
+                الوقت المنقضي:{' '}
+                <strong dir="ltr" className="font-num text-slate-900 dark:text-slate-100">
+                  {formatTime(liveElapsedSec)}
+                </strong>
+              </span>
+              <span className="font-semibold text-indigo-700 dark:text-indigo-300">
+                المرحلة: {lecture.stage || 'في الانتظار'}
+                {lecture.etaLabel ? ` · المتبقي: ${lecture.etaLabel}` : ''}
+              </span>
+            </div>
+            <p className="mt-2 text-xs leading-relaxed text-slate-500 dark:text-slate-400">
+              أول ما التفريغ يخلص هيظهرلك فوراً والملخصات هتكمل في الخلفية من غير ما تستناها.
+            </p>
           </div>
-          <div className="h-2 overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800">
-            <div
-              className="h-full bg-indigo-600 transition-all duration-500"
-              style={{ width: `${lecture.progress || 2}%` }}
-            />
-          </div>
-          <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-300">
-            <span>
-              {typeof lecture.elapsedSec === 'number' && lecture.elapsedSec > 0 ? (
-                <>
-                  مرّ{' '}
-                  <strong dir="ltr" className="font-num">
-                    {formatTime(lecture.elapsedSec)}
-                  </strong>
-                </>
-              ) : (
-                'بدأت المعالجة للتو…'
-              )}
-            </span>
-            <span className="font-semibold text-indigo-700 dark:text-indigo-300">
-              المتبقي: {lecture.etaLabel || 'بحسب الوقت الفعلي…'}
-            </span>
-          </div>
-          <p className="mt-2 text-xs leading-relaxed text-slate-500 dark:text-slate-400">
-            الوقت المتبقي تقدير حي بيتحدث تلقائياً حسب سرعة كل مرحلة — ممكن تقفل الصفحة وترجع بعدين.
-          </p>
-        </div>
-      )}
+        );
+      })()}
 
       {lecture?.status === 'failed' && (
         <div className="rounded-2xl border border-rose-200 bg-rose-50 p-5 sm:p-6 dark:border-rose-900 dark:bg-rose-950/40">
@@ -3472,6 +3619,208 @@ export function LectureViewer({
 
       {lecture?.status === 'done' && lecture.result && (
         <>
+          {lecture.summariesStatus === 'generating' && (() => {
+            const startedMs = lecture.startedAt ? Date.parse(lecture.startedAt) : NaN;
+            const liveElapsedSec = Number.isFinite(startedMs)
+              ? Math.max(0, Math.floor((liveNowMs - startedMs) / 1000))
+              : Math.max(0, lecture.elapsedSec || 0);
+            const pct = Math.max(84, Math.min(99, lecture.progress || 84));
+            return (
+              <div className="mb-4 rounded-xl border border-indigo-200 bg-indigo-50/85 px-4 py-3 text-xs text-indigo-950 dark:border-indigo-800/70 dark:bg-indigo-950/35 dark:text-indigo-100">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex min-w-0 items-center gap-2 font-bold">
+                    <Loader2 className="h-4 w-4 shrink-0 animate-spin text-indigo-600 dark:text-indigo-400" />
+                    <span className="truncate">
+                      {lecture.stage || 'التفريغ جاهز — جاري تجهيز الملخصات في الخلفية'}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-3 font-semibold text-indigo-700 dark:text-indigo-300">
+                    <span dir="ltr" className="font-num">
+                      {formatTime(liveElapsedSec)}
+                    </span>
+                    <span className="font-num">{pct}%</span>
+                  </div>
+                </div>
+                <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-indigo-200/80 dark:bg-indigo-900">
+                  <div
+                    className="h-full bg-indigo-600 transition-all duration-500"
+                    style={{ width: `${pct}%` }}
+                  />
+                </div>
+                <p className="mt-1.5 text-[11px] text-indigo-800/80 dark:text-indigo-200/80">
+                  التفريغ جاهز وتقدر تذاكر وتسمع المحاضرة دلوقتي — الملخصات هتظهر تلقائياً أول ما تخلص.
+                </p>
+              </div>
+            );
+          })()}
+
+          {lecture.summariesStatus === 'failed' && (
+            <div className="mb-4 flex items-center gap-2 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs font-medium text-amber-900 dark:border-amber-800/60 dark:bg-amber-950/40 dark:text-amber-200">
+              <AlertTriangle className="h-4 w-4 shrink-0" />
+              <span>التفريغ جاهز ومحفوظ، لكن تعذّر إكمال الملخصات تلقائياً بسبب ضغط مؤقت.</span>
+            </div>
+          )}
+
+          {(lecture.result.timing || lecture.timing) && (() => {
+            const tm = lecture.result.timing || lecture.timing!;
+            const fmtMs = (ms?: number) => {
+              if (typeof ms !== 'number' || !Number.isFinite(ms)) return '—';
+              if (ms < 1000) return `${Math.round(ms)} ms`;
+              const sec = ms / 1000;
+              if (sec < 60) return `${sec.toFixed(1)} ث`;
+              const m = Math.floor(sec / 60);
+              const s = Math.round(sec % 60);
+              return `${m} د ${s} ث`;
+            };
+            const handleCopyReport = () => {
+              const lines = [
+                `تقرير الأداء: ${lecture.title}`,
+                `الإجمالي: ${fmtMs(tm.totalMs)} | جاهزية التفريغ: ${fmtMs(tm.transcriptReadyMs)} | رفع Drive: ${fmtMs(tm.driveUploadMs)}`,
+                `Retry: ${tm.totalRetries} | 429: ${tm.total429} | Timeout: ${tm.totalTimeouts} | Models: ${tm.modelsUsed.join(', ') || '—'}`,
+                typeof tm.terminologyPass2Lines === 'number'
+                  ? `الجولة التانية لتصحيح المصطلحات: ${tm.terminologyPass2Lines}/${tm.terminologyTotalLines ?? '?'} سطر`
+                  : '',
+                '',
+                '| المرحلة | الوقت | الموديل | Retry | 429 | Timeout | ملاحظات |',
+                '| --- | --- | --- | --- | --- | --- | --- |',
+                ...tm.stages.map(
+                  (st) =>
+                    `| ${st.label} | ${fmtMs(st.durationMs)} | ${st.model || st.models?.join(', ') || '—'} | ${st.retries ?? 0} | ${st.rateLimits429 ?? 0} | ${st.timeouts ?? 0} | ${st.note || '—'} |`
+                ),
+                ...(tm.chunks.length
+                  ? [
+                      '',
+                      '| المقطع | الفترة | الوقت | الموديل | الكلمات | Retry | 429 | Timeout |',
+                      '| --- | --- | --- | --- | --- | --- | --- | --- |',
+                      ...tm.chunks.map(
+                        (ch) =>
+                          `| #${ch.index} | ${formatTime(ch.startSec)}–${formatTime(ch.endSec)} | ${fmtMs(ch.durationMs)} | ${ch.model} | ${ch.words ?? 0} | ${ch.retries} | ${ch.rateLimits429} | ${ch.timeouts} |`
+                      ),
+                    ]
+                  : []),
+              ].filter(Boolean);
+              navigator.clipboard?.writeText(lines.join('\n')).then(() => {
+                setTimingCopied(true);
+                window.setTimeout(() => setTimingCopied(false), 1800);
+              }).catch(() => {});
+            };
+            return (
+              <div className="mb-4 rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
+                <button
+                  type="button"
+                  onClick={() => setShowTimingReport((v) => !v)}
+                  className="flex w-full cursor-pointer items-center justify-between gap-2 px-4 py-2.5 text-right text-xs font-semibold text-slate-700 transition hover:bg-slate-50 dark:text-slate-200 dark:hover:bg-slate-800/60"
+                >
+                  <span className="flex flex-wrap items-center gap-2">
+                    <SlidersHorizontal className="h-3.5 w-3.5 text-slate-500" />
+                    <span>تقرير الأداء وزمن المراحل</span>
+                    <span className="font-num text-slate-500 dark:text-slate-400">
+                      · الإجمالي {fmtMs(tm.totalMs)}
+                      {typeof tm.transcriptReadyMs === 'number' ? ` · التفريغ ${fmtMs(tm.transcriptReadyMs)}` : ''}
+                      {tm.total429 > 0 ? ` · 429: ${tm.total429}` : ''}
+                    </span>
+                  </span>
+                  {showTimingReport ? (
+                    <ChevronUp className="h-4 w-4 shrink-0 text-slate-400" />
+                  ) : (
+                    <ChevronDown className="h-4 w-4 shrink-0 text-slate-400" />
+                  )}
+                </button>
+                {showTimingReport && (
+                  <div className="space-y-3 border-t border-slate-200 px-4 py-3 text-xs dark:border-slate-800">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap gap-3 text-[11px] text-slate-600 dark:text-slate-300">
+                        <span>Retry: <strong className="font-num">{tm.totalRetries}</strong></span>
+                        <span>429: <strong className="font-num">{tm.total429}</strong></span>
+                        <span>Timeout: <strong className="font-num">{tm.totalTimeouts}</strong></span>
+                        {tm.modelsUsed.length > 0 && (
+                          <span>الموديلات: <strong dir="ltr">{tm.modelsUsed.join(', ')}</strong></span>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={handleCopyReport}
+                        className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+                      >
+                        {timingCopied ? <Check className="h-3 w-3 text-emerald-600" /> : <Copy className="h-3 w-3" />}
+                        {timingCopied ? 'اتنسخ' : 'نسخ الجدول'}
+                      </button>
+                    </div>
+                    <div className="overflow-x-auto">
+                      <table className="w-full min-w-[540px] border-collapse text-right text-[11px]">
+                        <thead>
+                          <tr className="border-b border-slate-200 text-slate-500 dark:border-slate-800 dark:text-slate-400">
+                            <th className="py-1.5 pl-2 font-semibold">المرحلة</th>
+                            <th className="py-1.5 px-2 font-semibold">الوقت</th>
+                            <th className="py-1.5 px-2 font-semibold">الموديل</th>
+                            <th className="py-1.5 px-2 font-semibold">Retry</th>
+                            <th className="py-1.5 px-2 font-semibold">429</th>
+                            <th className="py-1.5 px-2 font-semibold">Timeout</th>
+                            <th className="py-1.5 pr-2 font-semibold">ملاحظات</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {tm.stages.map((st, idx) => (
+                            <tr key={`${st.key}-${idx}`} className="border-b border-slate-100 last:border-b-0 dark:border-slate-800/60">
+                              <td className="py-1.5 pl-2 font-medium text-slate-800 dark:text-slate-100">{st.label}</td>
+                              <td className="font-num py-1.5 px-2 whitespace-nowrap text-slate-700 dark:text-slate-200">{fmtMs(st.durationMs)}</td>
+                              <td dir="ltr" className="py-1.5 px-2 text-right font-mono text-[10px] text-slate-600 dark:text-slate-300">
+                                {st.model || st.models?.join(', ') || '—'}
+                              </td>
+                              <td className="font-num py-1.5 px-2">{st.retries ?? 0}</td>
+                              <td className="font-num py-1.5 px-2">{st.rateLimits429 ?? 0}</td>
+                              <td className="font-num py-1.5 px-2">{st.timeouts ?? 0}</td>
+                              <td className="py-1.5 pr-2 text-slate-500 dark:text-slate-400">{st.note || '—'}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                    {tm.chunks.length > 0 && (
+                      <div className="overflow-x-auto pt-1">
+                        <p className="mb-1 text-[11px] font-bold text-slate-700 dark:text-slate-200">
+                          تفاصيل مقاطع التفريغ ({tm.chunks.length})
+                        </p>
+                        <table className="w-full min-w-[520px] border-collapse text-right text-[11px]">
+                          <thead>
+                            <tr className="border-b border-slate-200 text-slate-500 dark:border-slate-800 dark:text-slate-400">
+                              <th className="py-1.5 pl-2 font-semibold">المقطع</th>
+                              <th className="py-1.5 px-2 font-semibold">الفترة</th>
+                              <th className="py-1.5 px-2 font-semibold">الوقت</th>
+                              <th className="py-1.5 px-2 font-semibold">الموديل</th>
+                              <th className="py-1.5 px-2 font-semibold">الكلمات</th>
+                              <th className="py-1.5 px-2 font-semibold">Retry</th>
+                              <th className="py-1.5 px-2 font-semibold">429</th>
+                              <th className="py-1.5 pr-2 font-semibold">Timeout</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {tm.chunks.map((ch) => (
+                              <tr key={ch.index} className="border-b border-slate-100 last:border-b-0 dark:border-slate-800/60">
+                                <td className="font-num py-1.5 pl-2 font-medium">#{ch.index}</td>
+                                <td dir="ltr" className="font-num py-1.5 px-2 text-right whitespace-nowrap text-slate-600 dark:text-slate-300">
+                                  {formatTime(ch.startSec)}–{formatTime(ch.endSec)}
+                                </td>
+                                <td className="font-num py-1.5 px-2 whitespace-nowrap">{fmtMs(ch.durationMs)}</td>
+                                <td dir="ltr" className="py-1.5 px-2 text-right font-mono text-[10px] text-slate-600 dark:text-slate-300">
+                                  {ch.model}
+                                </td>
+                                <td className="font-num py-1.5 px-2">{ch.words ?? 0}</td>
+                                <td className="font-num py-1.5 px-2">{ch.retries}</td>
+                                <td className="font-num py-1.5 px-2">{ch.rateLimits429}</td>
+                                <td className="font-num py-1.5 pr-2">{ch.timeouts}</td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            );
+          })()}
+
           {hasAudio && !isCloudOnly && lowRatio > 0.25 && (
             <div className="mb-4 flex items-center gap-2 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm font-medium text-amber-800 dark:border-amber-800/60 dark:bg-amber-950/40 dark:text-amber-200">
               <AlertTriangle className="h-4 w-4 shrink-0" />
@@ -3573,17 +3922,33 @@ export function LectureViewer({
                         hasAudio &&
                         !lecture.driveAudioFileId &&
                         (driveAuthExpiredKind === 'audio' || driveAuthExpiredKind === 'both');
-                      const needSlides =
+                      const needSlidesUpload =
                         hasSlides &&
-                        !lecture.driveSlidesFileId &&
+                        (!lecture.driveSlidesFileId || Boolean(pendingSlidesBlobRef.current)) &&
                         (driveAuthExpiredKind === 'slides' ||
                           driveAuthExpiredKind === 'both' ||
                           isVideoSlides);
+                      const needSlidesDownload =
+                        hasSlides &&
+                        Boolean(lecture.driveSlidesFileId) &&
+                        !localSlidesUrl &&
+                        !pdfDoc &&
+                        !pendingSlidesBlobRef.current;
                       if (needAudio) {
                         await handleSaveToDrive({ tokenOverride: token });
                       }
-                      if (needSlides) {
-                        await handleSaveSlidesToDrive({ tokenOverride: token });
+                      if (needSlidesUpload) {
+                        await handleSaveSlidesToDrive({
+                          tokenOverride: token,
+                          ...(pendingSlidesBlobRef.current
+                            ? {
+                                blobOverride: pendingSlidesBlobRef.current.blob,
+                                originalNameOverride: pendingSlidesBlobRef.current.name,
+                              }
+                            : {}),
+                        });
+                      } else if (needSlidesDownload) {
+                        await handleLoadSlidesFromDrive({ tokenOverride: token });
                       }
                     } catch (err) {
                       const code = (err as { code?: string })?.code || '';
@@ -3661,13 +4026,17 @@ export function LectureViewer({
                         <>
                           ملف PowerPoint الأصلي محفوظ في <strong>Google Drive الخاص بك</strong> — اضغط لتحميله أو أرفق نسخة PDF لعرض صور السلايدات هنا.
                         </>
+                      ) : slidesDriveStatus === 'failed' ? (
+                        <>
+                          ملف السلايدات المسجّل في Firestore مش موجود حالياً في Google Drive — تقدر ترفقه تاني وهيتحفظ في نفس المحاضرة من غير ما تفقد التفريغ أو الملاحظات.
+                        </>
                       ) : slidesDriveStatus === 'saved' ? (
                         <>
                           صور السلايدات متأكدة ومحفوظة كـ PDF في <strong>Google Drive الخاص بك</strong> — اضغط لتحميلها وعرض كل السلايدات هنا من أي جهاز.
                         </>
                       ) : (
                         <>
-                          معرّف ملف السلايدات مسجّل في Firestore — اربط Drive للتحقق من وجوده وتحميله هنا.
+                          ملف السلايدات مسجّل في Firestore ومحفوظ في <strong>Google Drive</strong> — تصريح الوصول انتهى بعد إعادة فتح الصفحة. اضغط الزرار لعرض السلايدات من غير ما ترفعها من جديد.
                         </>
                       )
                     ) : (
@@ -3678,13 +4047,13 @@ export function LectureViewer({
                         {hasTranscriptSegments
                           ? 'لكن التفريغ والملخص محفوظين.'
                           : 'لكن الملخص والأسئلة محفوظين.'}{' '}
-                        ارفع ملف السلايدات (PDF) مرة واحدة وهيتحفظ محلياً على جهازك تلقائياً.
+                        ارفع ملف السلايدات (PDF) مرة واحدة وهيتحفظ في حسابك تلقائياً.
                       </>
                     )}
                   </span>
                 </div>
                 <div className="flex shrink-0 flex-wrap items-center gap-2">
-                  {lecture.driveSlidesFileId && (
+                  {lecture.driveSlidesFileId && slidesDriveStatus !== 'failed' && (
                     <button
                       type="button"
                       disabled={driveSlidesSyncState !== 'idle'}
@@ -3699,19 +4068,25 @@ export function LectureViewer({
                       {driveSlidesSyncState === 'downloading'
                         ? 'جاري تحميل السلايدات…'
                         : driveIsPptxBackup
-                        ? 'تحميل ملف PowerPoint الأصلي من Drive'
+                        ? driveConnected
+                          ? 'تحميل ملف PowerPoint الأصلي من Drive'
+                          : 'اربط Drive لتحميل ملف PowerPoint'
+                        : needsDriveConnectForSlides
+                        ? 'اربط Drive لعرض السلايدات'
                         : 'تحميل السلايدات من Drive'}
                     </button>
                   )}
-                  <button
-                    type="button"
-                    disabled={driveSlidesSyncState !== 'idle'}
-                    onClick={() => attachSlidesInputRef.current?.click()}
-                    className="inline-flex min-h-[38px] cursor-pointer items-center gap-1.5 rounded-lg bg-amber-600 px-3.5 py-1.5 text-xs font-bold text-white transition hover:bg-amber-700 disabled:opacity-50"
-                  >
-                    <UploadCloud className="h-3.5 w-3.5" />
-                    إرفاق ملف السلايدات (PDF)
-                  </button>
+                  {(!lecture.driveSlidesFileId || slidesDriveStatus === 'failed' || driveIsPptxBackup) && (
+                    <button
+                      type="button"
+                      disabled={driveSlidesSyncState !== 'idle'}
+                      onClick={() => attachSlidesInputRef.current?.click()}
+                      className="inline-flex min-h-[38px] cursor-pointer items-center gap-1.5 rounded-lg bg-amber-600 px-3.5 py-1.5 text-xs font-bold text-white transition hover:bg-amber-700 disabled:opacity-50"
+                    >
+                      <UploadCloud className="h-3.5 w-3.5" />
+                      إرفاق ملف السلايدات (PDF)
+                    </button>
+                  )}
                 </div>
               </div>
               {driveSlidesError && (
@@ -3848,14 +4223,14 @@ export function LectureViewer({
                 </button>
               )}
 
-              {/* 2. Important Points chip (ALL viewports — always visible on mobile) */}
+              {/* 2. Important Points chip (Desktop only; inside Tools grid on mobile) */}
               <button
                 type="button"
                 aria-expanded={activeTopPanel === 'points'}
                 onClick={() =>
                   setActiveTopPanel((cur) => (cur === 'points' ? null : 'points'))
                 }
-                className={`inline-flex min-h-[38px] shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-[10px] border px-2 text-[11px] font-bold transition sm:gap-1.5 sm:px-2.5 sm:text-xs ${
+                className={`hidden min-h-[38px] shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-[10px] border px-2.5 text-xs font-bold transition md:inline-flex ${
                   activeTopPanel === 'points'
                     ? 'border-amber-500 bg-amber-500 text-white dark:border-[#fbbf24] dark:bg-[#d97706]'
                     : importantItems.length > 0
@@ -3864,7 +4239,7 @@ export function LectureViewer({
                 } ${importantItems.length === 0 ? 'md:hidden' : ''}`}
               >
                 <Star
-                  className={`hidden h-3.5 w-3.5 shrink-0 min-[390px]:inline ${
+                  className={`h-3.5 w-3.5 shrink-0 ${
                     activeTopPanel === 'points'
                       ? 'fill-white text-white'
                       : importantItems.length > 0
@@ -3897,28 +4272,48 @@ export function LectureViewer({
                 </button>
               )}
 
-              {/* 3. Study Kit / Review chip (ALL viewports) */}
+              {/* 3. Study Kit / Review chip (Desktop only; inside Tools grid on mobile) */}
               <button
                 type="button"
                 aria-expanded={activeTopPanel === 'studykit'}
                 onClick={() =>
                   setActiveTopPanel((cur) => (cur === 'studykit' ? null : 'studykit'))
                 }
-                className={`inline-flex min-h-[38px] shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-[10px] border px-2 text-[11px] font-bold transition sm:gap-1.5 sm:px-2.5 sm:text-xs ${
+                className={`hidden min-h-[38px] shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-[10px] border px-2.5 text-xs font-bold transition md:inline-flex ${
                   activeTopPanel === 'studykit'
                     ? 'border-[#4f46e5] bg-[#4f46e5] text-white'
                     : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-100 dark:border-[#33415f] dark:bg-[#172038] dark:text-[#c7d2fe] dark:hover:bg-[#1f2b49]'
                 }`}
               >
-                <Sparkles className="hidden h-3.5 w-3.5 shrink-0 min-[390px]:inline" />
+                <Sparkles className="h-3.5 w-3.5 shrink-0" />
                 <span>المراجعة</span>
                 {studyKit &&
                   (studyKit.quiz.length > 0 || studyKit.flashcards.length > 0) && (
-                    <span className="font-num hidden opacity-80 sm:inline">
+                    <span className="font-num opacity-80">
                       ({studyKit.quiz.length + studyKit.flashcards.length})
                     </span>
                   )}
               </button>
+
+              {/* Ask the Lecture chip (ALL viewports — primary mobile action) */}
+              {(segments.length > 0 || slideSummaries.length > 0) && (
+                <button
+                  type="button"
+                  aria-expanded={activeTopPanel === 'ask'}
+                  onClick={() => {
+                    setActiveTopPanel((cur) => (cur === 'ask' ? null : 'ask'));
+                    setMobileToolsOpen(false);
+                  }}
+                  className={`inline-flex min-h-[40px] shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-[10px] border px-3 text-xs font-bold transition md:min-h-[38px] md:px-2.5 ${
+                    activeTopPanel === 'ask'
+                      ? 'border-[#4f46e5] bg-[#4f46e5] text-white'
+                      : 'border-indigo-300 bg-indigo-50/90 text-indigo-800 hover:bg-indigo-100 dark:border-[#4f46e5]/60 dark:bg-[#1a2544] dark:text-indigo-200 dark:hover:bg-[#233158]'
+                  }`}
+                >
+                  <MessageSquareText className="h-3.5 w-3.5 shrink-0" />
+                  <span>اسأل</span>
+                </button>
+              )}
 
               {/* Desktop-only: Quality Audit chip */}
               {lecture.result.quality && (
@@ -3987,7 +4382,7 @@ export function LectureViewer({
                   setExportMenuOpen(false);
                   setSearchBarOpen(false);
                 }}
-                className={`inline-flex min-h-[38px] shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-[10px] border px-2 text-[11px] font-bold transition sm:gap-1.5 sm:px-2.5 sm:text-xs md:mr-auto ${
+                className={`inline-flex min-h-[40px] shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-[10px] border px-3 text-xs font-bold transition md:mr-auto md:min-h-[38px] md:px-2.5 ${
                   mobileToolsOpen ||
                   editAlignment ||
                   realigning ||
@@ -4003,7 +4398,10 @@ export function LectureViewer({
                 ) : (
                   <SlidersHorizontal className="h-3.5 w-3.5 shrink-0" />
                 )}
-                أدوات
+                <span>أدوات</span>
+                {importantItems.length > 0 && !mobileToolsOpen && (
+                  <span className="h-2 w-2 rounded-full bg-amber-500 md:hidden" />
+                )}
               </button>
 
               {/* Desktop-only: Export toggle */}
@@ -4163,8 +4561,89 @@ export function LectureViewer({
             {/* Unified collapsible Tools drawer (contains ALL hidden mobile actions + filters, layout, font size, alignment, terms & Drive slide sync) */}
             {mobileToolsOpen && (
               <div className="mt-2 space-y-2.5 border-t border-slate-200/80 pt-2.5 dark:border-[#26324d]">
-                {/* Mobile-only controls moved off the main row so mobile stays strictly 4 items */}
-                <div className="flex flex-wrap items-center gap-1.5 border-b border-slate-100 pb-2.5 text-xs md:hidden dark:border-[#26324d]">
+                {/* Mobile-only controls organized as a clean 2-column grid */}
+                <div className="grid grid-cols-2 gap-2 border-b border-slate-100 pb-3 text-xs md:hidden dark:border-[#26324d]">
+                  <button
+                    type="button"
+                    aria-expanded={activeTopPanel === 'points'}
+                    onClick={() => {
+                      setActiveTopPanel((cur) => (cur === 'points' ? null : 'points'));
+                      setMobileToolsOpen(false);
+                    }}
+                    className={`inline-flex min-h-[42px] cursor-pointer items-center justify-center gap-1.5 rounded-[10px] border px-2.5 font-bold transition ${
+                      activeTopPanel === 'points'
+                        ? 'border-amber-500 bg-amber-500 text-white'
+                        : importantItems.length > 0
+                        ? 'border-amber-300 bg-amber-50/90 text-amber-900 dark:border-[#6b5417] dark:bg-[#241d0c] dark:text-[#fbbf24]'
+                        : 'border-slate-300 bg-white text-slate-700 dark:border-[#33415f] dark:bg-[#172038] dark:text-[#c7d2fe]'
+                    }`}
+                  >
+                    <Star
+                      className={`h-3.5 w-3.5 shrink-0 ${
+                        activeTopPanel === 'points'
+                          ? 'fill-white text-white'
+                          : importantItems.length > 0
+                          ? 'fill-amber-400 text-amber-500'
+                          : 'text-slate-400'
+                      }`}
+                    />
+                    <span>المهم</span>
+                    {importantItems.length > 0 && (
+                      <span className="font-num opacity-85">({importantItems.length})</span>
+                    )}
+                  </button>
+
+                  <button
+                    type="button"
+                    aria-expanded={activeTopPanel === 'studykit'}
+                    onClick={() => {
+                      setActiveTopPanel((cur) => (cur === 'studykit' ? null : 'studykit'));
+                      setMobileToolsOpen(false);
+                    }}
+                    className={`inline-flex min-h-[42px] cursor-pointer items-center justify-center gap-1.5 rounded-[10px] border px-2.5 font-bold transition ${
+                      activeTopPanel === 'studykit'
+                        ? 'border-[#4f46e5] bg-[#4f46e5] text-white'
+                        : 'border-slate-300 bg-white text-slate-700 dark:border-[#33415f] dark:bg-[#172038] dark:text-[#c7d2fe]'
+                    }`}
+                  >
+                    <Sparkles className="h-3.5 w-3.5 shrink-0" />
+                    <span>المراجعة</span>
+                    {studyKit &&
+                      (studyKit.quiz.length > 0 || studyKit.flashcards.length > 0) && (
+                        <span className="font-num opacity-80">
+                          ({studyKit.quiz.length + studyKit.flashcards.length})
+                        </span>
+                      )}
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMobileToolsOpen(false);
+                      setSearchBarOpen(true);
+                    }}
+                    className={`inline-flex min-h-[42px] cursor-pointer items-center justify-center gap-1.5 rounded-[10px] border px-2.5 font-bold ${
+                      normalizedQuery
+                        ? 'border-[#4f46e5] bg-indigo-50 text-indigo-700 dark:border-[#818cf8] dark:bg-[#172038] dark:text-[#c7d2fe]'
+                        : 'border-slate-300 bg-white text-slate-700 dark:border-[#33415f] dark:bg-[#172038] dark:text-[#c7d2fe]'
+                    }`}
+                  >
+                    <Search className="h-3.5 w-3.5 shrink-0" />
+                    بحث في المحاضرة
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMobileToolsOpen(false);
+                      handleShareSummary();
+                    }}
+                    className="inline-flex min-h-[42px] cursor-pointer items-center justify-center gap-1.5 rounded-[10px] bg-[#4f46e5] px-2.5 font-bold text-white"
+                  >
+                    <Share2 className="h-3.5 w-3.5 shrink-0" />
+                    مشاركة
+                  </button>
+
                   {segments.length > 0 && (
                     <button
                       type="button"
@@ -4176,13 +4655,13 @@ export function LectureViewer({
                         setMarkImportantMode((v) => !v);
                         setMobileToolsOpen(false);
                       }}
-                      className={`inline-flex min-h-[38px] cursor-pointer items-center gap-1.5 rounded-[10px] border px-3 font-bold transition ${
+                      className={`inline-flex min-h-[42px] cursor-pointer items-center justify-center gap-1.5 rounded-[10px] border px-2.5 font-bold transition ${
                         markImportantMode
                           ? 'border-amber-500 bg-amber-500 text-white'
                           : 'border-slate-300 bg-white text-indigo-700 dark:border-[#33415f] dark:bg-[#172038] dark:text-[#c7d2fe]'
                       }`}
                     >
-                      <Highlighter className="h-3.5 w-3.5" />
+                      <Highlighter className="h-3.5 w-3.5 shrink-0" />
                       {markImportantMode ? 'إنهاء التحديد' : 'تحديد المهم'}
                     </button>
                   )}
@@ -4195,14 +4674,14 @@ export function LectureViewer({
                         setActiveTopPanel((cur) => (cur === 'overview' ? null : 'overview'));
                         setMobileToolsOpen(false);
                       }}
-                      className={`inline-flex min-h-[38px] cursor-pointer items-center gap-1.5 rounded-[10px] border px-3 font-bold ${
+                      className={`inline-flex min-h-[42px] cursor-pointer items-center justify-center gap-1.5 rounded-[10px] border px-2.5 font-bold ${
                         activeTopPanel === 'overview'
                           ? 'border-[#4f46e5] bg-[#4f46e5] text-white'
                           : 'border-slate-300 bg-white text-slate-700 dark:border-[#33415f] dark:bg-[#172038] dark:text-[#c7d2fe]'
                       }`}
                     >
-                      <BookOpenText className="h-3.5 w-3.5" />
-                      نظرة عامة والفهرس
+                      <BookOpenText className="h-3.5 w-3.5 shrink-0" />
+                      نظرة عامة
                     </button>
                   )}
 
@@ -4214,13 +4693,13 @@ export function LectureViewer({
                         setActiveTopPanel((cur) => (cur === 'quality' ? null : 'quality'));
                         setMobileToolsOpen(false);
                       }}
-                      className={`inline-flex min-h-[38px] cursor-pointer items-center gap-1.5 rounded-[10px] border px-3 font-bold ${
+                      className={`inline-flex min-h-[42px] cursor-pointer items-center justify-center gap-1.5 rounded-[10px] border px-2.5 font-bold ${
                         activeTopPanel === 'quality'
                           ? 'border-[#4f46e5] bg-[#4f46e5] text-white'
                           : 'border-slate-300 bg-white text-slate-700 dark:border-[#33415f] dark:bg-[#172038] dark:text-[#c7d2fe]'
                       }`}
                     >
-                      <ShieldCheck className="h-3.5 w-3.5" />
+                      <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
                       الجودة <span dir="ltr" className="font-num">{lecture.result.quality.score}</span>
                     </button>
                   )}
@@ -4233,44 +4712,16 @@ export function LectureViewer({
                         setMobileToolsOpen(false);
                         handleGenerateSummaries();
                       }}
-                      className="inline-flex min-h-[38px] cursor-pointer items-center gap-1.5 rounded-[10px] bg-[#4f46e5] px-3 font-bold text-white disabled:opacity-50"
+                      className="inline-flex min-h-[42px] cursor-pointer items-center justify-center gap-1.5 rounded-[10px] bg-[#4f46e5] px-2.5 font-bold text-white disabled:opacity-50"
                     >
                       {generatingSummaries ? (
                         <Loader2 className="h-3.5 w-3.5 animate-spin" />
                       ) : (
-                        <ListChecks className="h-3.5 w-3.5" />
+                        <ListChecks className="h-3.5 w-3.5 shrink-0" />
                       )}
                       {generatingSummaries ? 'جاري التلخيص…' : 'ولّد ملخص'}
                     </button>
                   )}
-
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setMobileToolsOpen(false);
-                      setSearchBarOpen(true);
-                    }}
-                    className={`inline-flex min-h-[38px] cursor-pointer items-center gap-1.5 rounded-[10px] border px-3 font-bold ${
-                      normalizedQuery
-                        ? 'border-[#4f46e5] bg-indigo-50 text-indigo-700 dark:border-[#818cf8] dark:bg-[#172038] dark:text-[#c7d2fe]'
-                        : 'border-slate-300 bg-white text-slate-700 dark:border-[#33415f] dark:bg-[#172038] dark:text-[#c7d2fe]'
-                    }`}
-                  >
-                    <Search className="h-3.5 w-3.5" />
-                    بحث
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setMobileToolsOpen(false);
-                      handleShareSummary();
-                    }}
-                    className="inline-flex min-h-[38px] cursor-pointer items-center gap-1.5 rounded-[10px] bg-[#4f46e5] px-3 font-bold text-white"
-                  >
-                    <Share2 className="h-3.5 w-3.5" />
-                    مشاركة
-                  </button>
                 </div>
 
                 {/* Mobile-only Export buttons right inside Tools */}
@@ -4523,7 +4974,7 @@ export function LectureViewer({
                             : 'حفظ صور السلايدات في Drive'}
                         </button>
                       )}
-                    {user?.uid && lecture.driveSlidesFileId && isCloudOnly && !pdfDoc && (
+                    {user?.uid && lecture.driveSlidesFileId && isCloudOnly && !pdfDoc && slidesDriveStatus !== 'failed' && (
                       <button
                         type="button"
                         disabled={driveSlidesSyncState !== 'idle'}
@@ -4535,10 +4986,12 @@ export function LectureViewer({
                         ) : (
                           <Cloud className="h-3.5 w-3.5" />
                         )}
-                        تحميل السلايدات من Drive
+                        {needsDriveConnectForSlides
+                          ? 'اربط Drive لعرض السلايدات'
+                          : 'تحميل السلايدات من Drive'}
                       </button>
                     )}
-                    {isCloudOnly && !pdfDoc && (
+                    {isCloudOnly && !pdfDoc && (!lecture.driveSlidesFileId || slidesDriveStatus === 'failed' || driveIsPptxBackup) && (
                       <button
                         type="button"
                         disabled={driveSlidesSyncState !== 'idle'}
@@ -4695,6 +5148,18 @@ export function LectureViewer({
                   </nav>
                 )}
               </section>
+            )}
+
+            {activeTopPanel === 'ask' && (
+              <div className="mt-3">
+                <AskLecturePanel
+                  unitLabel={unitLabel}
+                  hasAudio={hasAudioFile}
+                  onAsk={handleAskLecture}
+                  onJumpToCitation={handleJumpToCitation}
+                  onClose={() => setActiveTopPanel(null)}
+                />
+              </div>
             )}
 
             {activeTopPanel === 'studykit' && (
@@ -4867,6 +5332,14 @@ export function LectureViewer({
                       totalSlides={slideCount}
                       eager
                       pdfStatus={slidePdfStatus}
+                      missingMessage={
+                        needsDriveConnectForSlides
+                          ? 'ملف السلايدات موجود في Google Drive — اربط Drive لعرض السلايدات.'
+                          : undefined
+                      }
+                      retryLabel={
+                        needsDriveConnectForSlides ? 'اربط Drive لعرض السلايدات' : 'تحميل من Drive'
+                      }
                       onRetryPdf={() => {
                         if (isCloudOnly && lecture.driveSlidesFileId) {
                           handleLoadSlidesFromDrive();
@@ -4885,7 +5358,9 @@ export function LectureViewer({
                         {unitLabel} {safeCurrentSlide} من {slideCount}
                       </span>
                       <span className="text-[11px] font-medium text-amber-700 dark:text-amber-300">
-                        صورة السلايد غير متاحة حالياً
+                        {needsDriveConnectForSlides
+                          ? 'محفوظة في Drive (اربط للعرض)'
+                          : 'صورة السلايد غير متاحة حالياً'}
                       </span>
                     </div>
                     {currentGroup.summary?.sourceText || slideAssetBySlide.get(safeCurrentSlide)?.text ? (
@@ -4895,6 +5370,21 @@ export function LectureViewer({
                       >
                         {currentGroup.summary?.sourceText || slideAssetBySlide.get(safeCurrentSlide)?.text}
                       </p>
+                    ) : needsDriveConnectForSlides ? (
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <p className="text-xs text-slate-600 dark:text-slate-300">
+                          ملف السلايدات محفوظ بالفعل في حسابك على Google Drive — اربط Drive لعرض كل السلايدات من غير إعادة رفع.
+                        </p>
+                        <button
+                          type="button"
+                          disabled={driveSlidesSyncState !== 'idle'}
+                          onClick={() => handleLoadSlidesFromDrive()}
+                          className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-indigo-700 disabled:opacity-50"
+                        >
+                          <Cloud className="h-3.5 w-3.5" />
+                          اربط Drive لعرض السلايدات
+                        </button>
+                      </div>
                     ) : (
                       <p className="text-xs text-slate-500 dark:text-slate-400">
                         ارفع ملف السلايدات (PDF) من الشريط فوق عشان تعرض صور السلايدات وتتحفظ في Google Drive.
@@ -5219,6 +5709,14 @@ export function LectureViewer({
                           pageNumber={group.slideNumber}
                           totalSlides={slideCount}
                           pdfStatus={slidePdfStatus}
+                          missingMessage={
+                            needsDriveConnectForSlides
+                              ? 'ملف السلايدات موجود في Google Drive — اربط Drive لعرض السلايدات.'
+                              : undefined
+                          }
+                          retryLabel={
+                            needsDriveConnectForSlides ? 'اربط Drive لعرض السلايدات' : 'تحميل من Drive'
+                          }
                           onRetryPdf={() => {
                             if (isCloudOnly && lecture.driveSlidesFileId) {
                               handleLoadSlidesFromDrive();

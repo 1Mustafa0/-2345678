@@ -1,4 +1,4 @@
-import { BookOpen, Cloud, Film, Loader2, Mic, ShieldCheck } from 'lucide-react';
+import { Cloud, Film, Loader2, Mic, ShieldCheck } from 'lucide-react';
 import type { Theme } from '../lib/theme';
 import { ThemeToggle } from './ThemeToggle';
 
@@ -21,9 +21,11 @@ export function AuthGateCard({
     <div className="mx-auto flex min-h-screen max-w-2xl flex-col justify-center px-4 py-10 sm:px-6">
       <div className="mb-6 flex items-center justify-between">
         <div className="flex items-center gap-3">
-          <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-indigo-600 text-white">
-            <BookOpen className="h-5 w-5" />
-          </div>
+          <img
+            src="/icon-192.png"
+            alt="ملخص المحاضرات"
+            className="h-10 w-10 shrink-0 rounded-xl shadow-xs"
+          />
           <span className="text-lg font-bold text-slate-900 dark:text-slate-50">
             ملخص المحاضرات
           </span>

@@ -27,13 +27,21 @@ import {
   analyzeAudioOnly,
   analyzeSegments,
   annotateVideoSegments,
+  answerCourseQuestion,
+  answerLectureQuestion,
+  createCallMetrics,
   extractTextsFromVideoSlides,
   generateLectureOverview,
   generateSlideSummaries,
   generateStudyKit,
+  isFilenameOrPlaceholderTitle,
+  mergeCallMetrics,
   normalizeEnglishTermsInSegments,
+  runWithMetrics,
   suggestLectureTitle,
   transcribeChunks,
+  type CallMetricsCollector,
+  type CourseQaLectureInput,
 } from './server/lib/gemini.ts';
 import {
   extractVideoSlideFrames,
@@ -68,17 +76,20 @@ import {
 } from './server/lib/uploads.ts';
 import type {
   AnalyzedSegment,
+  ChunkTiming,
   CourseFolder,
   LectureDetail,
   LectureLanguage,
   LectureMeta,
   LectureResult,
+  PipelineTimingMetrics,
   PptSlideAsset,
   SearchHit,
   SectionMode,
   SharedLecturePayload,
   SlidesSourceType,
   SlideSummary,
+  StageTiming,
   StudyKit,
   TranscriptSegment,
 } from './src/types/lecture.ts';
@@ -89,7 +100,18 @@ const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT) || 3000;
 const MOCK = process.env.MOCK_AI === '1';
 const CLOUD_AUTH_ENABLED = isFirebaseAuthConfigured();
-const DATA_DIR = path.resolve(process.env.DATA_DIR || path.join(__dirname, 'data'));
+const SUSPICIOUS_DATA_DIR_RE = /^(?:AQ\.|AIza|sk-|ghp_|gho_|ya29\.)/i;
+function resolveSafeDataDir(defaultDir: string): string {
+  const raw = (process.env.DATA_DIR || '').trim();
+  if (!raw) return defaultDir;
+  const base = path.basename(raw);
+  if (SUSPICIOUS_DATA_DIR_RE.test(raw) || SUSPICIOUS_DATA_DIR_RE.test(base)) {
+    console.warn('[config] Ignoring DATA_DIR because it looks like a secret/token rather than a folder path; using default ./data.');
+    return defaultDir;
+  }
+  return path.resolve(raw);
+}
+const DATA_DIR = resolveSafeDataDir(path.join(__dirname, 'data'));
 const LECTURES_DIR = path.join(DATA_DIR, 'lectures');
 const SHARES_DIR = path.join(DATA_DIR, 'shares');
 const TMP_DIR = path.join(DATA_DIR, 'tmp');
@@ -166,10 +188,11 @@ function resolveMediaExtension(originalName?: string, mime?: string): string {
 }
 
 function isLikelyVideoMedia(originalName?: string, mime?: string): boolean {
-  const rawExt = path.extname(String(originalName || '').trim()).toLowerCase();
-  if (VIDEO_MEDIA_EXTS.has(rawExt)) return true;
   const cleanMime = String(mime || '').trim().toLowerCase();
-  return cleanMime.startsWith('video/');
+  if (cleanMime.startsWith('audio/')) return false;
+  if (cleanMime.startsWith('video/')) return true;
+  const rawExt = path.extname(String(originalName || '').trim()).toLowerCase();
+  return VIDEO_MEDIA_EXTS.has(rawExt);
 }
 
 const ALLOWED_SLIDES_EXTS = new Set([
@@ -282,7 +305,10 @@ function deriveFallbackTitle(fileName?: string): string {
     .replace(/\s+/g, ' ')
     .trim()
     .slice(0, 90);
-  return base || 'محاضرة جديدة';
+  if (!base || isFilenameOrPlaceholderTitle(fileName) || isFilenameOrPlaceholderTitle(base)) {
+    return 'محاضرة قيد التسمية…';
+  }
+  return base;
 }
 
 interface StoredShareSnapshot extends SharedLecturePayload {
@@ -386,7 +412,7 @@ async function setStatus(id: string, patch: Partial<LectureMeta>): Promise<void>
         // file does not exist yet
       }
       const merged: Partial<LectureMeta> = { ...cur, ...patch };
-      if (merged.status === 'processing') {
+      if (merged.status === 'processing' || (merged.status === 'done' && merged.summariesStatus === 'generating')) {
         const startedAtMs = merged.startedAt ? Date.parse(merged.startedAt) : Date.now();
         if (!merged.startedAt || !Number.isFinite(startedAtMs)) {
           merged.startedAt = new Date().toISOString();
@@ -703,13 +729,73 @@ for (const entry of fs.readdirSync(LECTURES_DIR)) {
       st.error =
         'السيرفر اتعمله إعادة تشغيل أثناء المعالجة — ملفاتك والأجزاء اللي خلصت محفوظة، اضغط «إعادة المحاولة بدون رفع تاني» وهتكمل.';
       fs.writeFileSync(p, JSON.stringify(st), 'utf8');
+    } else if (st.status === 'done' && st.summariesStatus === 'generating') {
+      st.summariesStatus = 'failed';
+      st.stage = 'التفريغ جاهز (توقفت الملخصات بسبب إعادة تشغيل السيرفر)';
+      fs.writeFileSync(p, JSON.stringify(st), 'utf8');
     }
   } catch {
     // ignore corrupt folder
   }
 }
 
-let queue: Promise<void> = Promise.resolve();
+const MAX_CONCURRENT_JOBS = 2;
+const JOB_WATCHDOG_MS = 25 * 60 * 1000;
+const pendingJobs: Array<{ id: string; task: () => Promise<void> }> = [];
+const runningJobIds = new Set<string>();
+let activeJobCount = 0;
+
+function runNextJobs(): void {
+  while (activeJobCount < MAX_CONCURRENT_JOBS && pendingJobs.length > 0) {
+    const idx = pendingJobs.findIndex((j) => !runningJobIds.has(j.id));
+    if (idx === -1) break;
+    const job = pendingJobs.splice(idx, 1)[0];
+    activeJobCount++;
+    runningJobIds.add(job.id);
+
+    let watchdogTimer: ReturnType<typeof setTimeout> | null = null;
+    const watchdogPromise = new Promise<void>((_, reject) => {
+      watchdogTimer = setTimeout(() => {
+        reject(new Error('__WATCHDOG_TIMEOUT__'));
+      }, JOB_WATCHDOG_MS);
+    });
+
+    Promise.race([
+      Promise.resolve().then(() => job.task()),
+      watchdogPromise,
+    ])
+      .catch(async (err) => {
+        if (err instanceof Error && err.message === '__WATCHDOG_TIMEOUT__') {
+          console.error(`[queue:${job.id}] watchdog timeout after ${JOB_WATCHDOG_MS / 60000} min`);
+          try {
+            const cur = await readJson<LectureMeta>(statusPath(job.id));
+            if (cur?.status === 'processing') {
+              await setStatus(job.id, {
+                status: 'failed',
+                error:
+                  'المعالجة طوّلت أكتر من 25 دقيقة واتوقفت تلقائياً لمنع التعليق — الأجزاء اللي خلصت محفوظة، اضغط «إعادة المحاولة بدون رفع تاني» أو استكمل من Drive.',
+              });
+            }
+          } catch (statusErr) {
+            console.error(`[queue:${job.id}] watchdog status update failed`, statusErr);
+          }
+        } else {
+          console.error(`[queue:${job.id}]`, err);
+        }
+      })
+      .finally(() => {
+        if (watchdogTimer) clearTimeout(watchdogTimer);
+        runningJobIds.delete(job.id);
+        activeJobCount--;
+        runNextJobs();
+      });
+  }
+}
+
+function enqueueLecture(id: string, task: () => Promise<void>): void {
+  pendingJobs.push({ id, task });
+  runNextJobs();
+}
 
 async function transcribeEmbeddedMedia(
   dir: string,
@@ -820,6 +906,7 @@ async function processLecture(
     reuseAudio?: boolean;
     extractVideoSlides?: boolean;
     autoTitlePending?: boolean;
+    driveUploadMs?: number;
   }
 ): Promise<void> {
   const dir = path.join(LECTURES_DIR, id);
@@ -829,6 +916,107 @@ async function processLecture(
   let hasSlides = params.hasSlides;
   let sectionMode: SectionMode = hasSlides ? 'slides' : 'topics';
   let finalTitle = params.title;
+
+  const pipelineStartMs = Date.now();
+  const stageTimings: StageTiming[] = [];
+  const chunkTimings: ChunkTiming[] = [];
+  const allModels = new Set<string>();
+  let terminologyPass1Ms: number | undefined;
+  let terminologyPass2Ms: number | undefined;
+  let terminologyPass2Lines: number | undefined;
+  let terminologyTotalLines: number | undefined;
+  let transcriptReadyMs: number | undefined;
+  let totalRetries = 0;
+  let total429 = 0;
+  let totalTimeouts = 0;
+  let transcriptExposed = false;
+
+  const registerMetrics = (m?: CallMetricsCollector) => {
+    if (!m) return;
+    totalRetries += m.retries;
+    total429 += m.rateLimits429;
+    totalTimeouts += m.timeouts;
+    for (const modelName of Object.keys(m.models)) {
+      if (modelName) allModels.add(modelName);
+    }
+  };
+
+  const recordStage = (entry: StageTiming) => {
+    stageTimings.push(entry);
+    if (entry.model) allModels.add(entry.model);
+    if (entry.models) {
+      for (const m of entry.models) {
+        if (m) allModels.add(m);
+      }
+    }
+  };
+
+  const runMeasuredStage = async <T>(
+    key: string,
+    label: string,
+    fn: () => Promise<T>,
+    opts?: { trackGemini?: boolean; note?: (res: T) => string | undefined }
+  ): Promise<T> => {
+    const t0 = Date.now();
+    const collector = opts?.trackGemini ? createCallMetrics() : undefined;
+    try {
+      const res = collector ? await runWithMetrics(collector, fn) : await fn();
+      const durationMs = Date.now() - t0;
+      const models = collector ? Object.keys(collector.models).filter(Boolean) : [];
+      if (collector) registerMetrics(collector);
+      recordStage({
+        key,
+        label,
+        durationMs,
+        ...(collector?.lastModel ? { model: collector.lastModel } : {}),
+        ...(models.length ? { models } : {}),
+        ...(collector ? { retries: collector.retries, rateLimits429: collector.rateLimits429, timeouts: collector.timeouts } : {}),
+        ...(opts?.note ? { note: opts.note(res) } : {}),
+      });
+      return res;
+    } catch (err) {
+      const durationMs = Date.now() - t0;
+      const models = collector ? Object.keys(collector.models).filter(Boolean) : [];
+      if (collector) registerMetrics(collector);
+      recordStage({
+        key,
+        label,
+        durationMs,
+        ...(collector?.lastModel ? { model: collector.lastModel } : {}),
+        ...(models.length ? { models } : {}),
+        ...(collector ? { retries: collector.retries, rateLimits429: collector.rateLimits429, timeouts: collector.timeouts } : {}),
+        note: 'فشلت المرحلة',
+      });
+      throw err;
+    }
+  };
+
+  const buildTimingSnapshot = (): PipelineTimingMetrics => ({
+    ...(typeof params.driveUploadMs === 'number' && params.driveUploadMs >= 0
+      ? { driveUploadMs: Math.round(params.driveUploadMs) }
+      : {}),
+    totalMs: Math.max(0, Date.now() - pipelineStartMs),
+    ...(typeof transcriptReadyMs === 'number' ? { transcriptReadyMs } : {}),
+    stages: [...stageTimings],
+    chunks: [...chunkTimings].sort((a, b) => a.index - b.index),
+    ...(typeof terminologyPass2Lines === 'number' ? { terminologyPass2Lines } : {}),
+    ...(typeof terminologyTotalLines === 'number' ? { terminologyTotalLines } : {}),
+    ...(typeof terminologyPass1Ms === 'number' ? { terminologyPass1Ms } : {}),
+    ...(typeof terminologyPass2Ms === 'number' ? { terminologyPass2Ms } : {}),
+    totalRetries,
+    total429,
+    totalTimeouts,
+    modelsUsed: [...allModels],
+    recordedAt: new Date().toISOString(),
+  });
+
+  if (typeof params.driveUploadMs === 'number' && params.driveUploadMs >= 0) {
+    recordStage({
+      key: 'drive_upload',
+      label: 'رفع الملفات إلى Google Drive',
+      durationMs: Math.round(params.driveUploadMs),
+    });
+  }
 
   try {
     let total = 0;
@@ -872,10 +1060,16 @@ async function processLecture(
           progress: 6,
           error: undefined,
         });
-        const ppt = await extractPresentationFile(
-          params.slidesFilePath,
-          params.slidesOriginalName || 'slides.pptx',
-          path.join(dir, 'media')
+        const ppt = await runMeasuredStage(
+          'pptx_parse',
+          'قراءة ملف PowerPoint',
+          () =>
+            extractPresentationFile(
+              params.slidesFilePath!,
+              params.slidesOriginalName || 'slides.pptx',
+              path.join(dir, 'media')
+            ),
+          { note: (r) => `${r.slideTexts.length} سلايد` }
         );
         slidesSourceType = ppt.sourceType;
         workingTexts = ppt.slideTexts;
@@ -980,10 +1174,8 @@ async function processLecture(
             }
             const shouldTryVideoSlides =
               !hasSlides && params.extractVideoSlides !== false && fs.existsSync(params.mediaPath);
-            const mediaExtHint = path.extname(params.mediaPath).toLowerCase();
             const isVideoUpload = shouldTryVideoSlides
-              ? (await hasVideoStream(params.mediaPath)) ||
-                isLikelyVideoMedia(params.mediaOriginalName || mediaExtHint, params.mediaMime)
+              ? await hasVideoStream(params.mediaPath)
               : false;
 
             await setStatus(id, {
@@ -996,14 +1188,16 @@ async function processLecture(
               progress: 10,
               error: undefined,
             });
-            if (MOCK) {
-              await toSpeechMp3(params.mediaPath, audio);
-            } else {
-              await Promise.all([
-                toSpeechMp3(params.mediaPath, audio),
-                toCleanMp3(params.mediaPath, clean),
-              ]);
-            }
+            await runMeasuredStage('audio_convert', 'تحويل وتجهيز الصوت', async () => {
+              if (MOCK) {
+                await toSpeechMp3(params.mediaPath!, audio);
+              } else {
+                await Promise.all([
+                  toSpeechMp3(params.mediaPath!, audio),
+                  toCleanMp3(params.mediaPath!, clean),
+                ]);
+              }
+            });
             total = await duration(audio);
 
             // Auto-extract unique on-screen slide frames BEFORE deleting the uploaded media file.
@@ -1011,11 +1205,17 @@ async function processLecture(
               const mediaDir = path.join(dir, 'media');
               let rawFrames: VideoSlideFrame[] = [];
               try {
-                rawFrames = await extractVideoSlideFrames(params.mediaPath, mediaDir, total, {
-                  onProgress: async (pct, stage) => {
-                    await setStatus(id, { progress: pct, stage });
-                  },
-                });
+                rawFrames = await runMeasuredStage(
+                  'video_extract',
+                  'استخراج صور السلايدات من الفيديو',
+                  () =>
+                    extractVideoSlideFrames(params.mediaPath!, mediaDir, total, {
+                      onProgress: async (pct, stage) => {
+                        await setStatus(id, { progress: pct, stage });
+                      },
+                    }),
+                  { note: (frames) => `${frames.length} سلايد` }
+                );
               } catch (vidErr) {
                 console.warn(`[video-slides:${id}]`, vidErr instanceof Error ? vidErr.message : vidErr);
                 rawFrames = [];
@@ -1053,14 +1253,20 @@ async function processLecture(
                     progress: 12,
                   });
                   try {
-                    const ocr = await extractTextsFromVideoSlides(mediaDir, rawFrames, {
-                      onProgress: async (done, count) => {
-                        await setStatus(id, {
-                          stage: `بقرأ نصوص السلايدات من الفيديو (${done}/${count})`,
-                          progress: 12 + Math.round((done / Math.max(1, count)) * 4),
-                        });
-                      },
-                    });
+                    const ocr = await runMeasuredStage(
+                      'video_ocr',
+                      'قراءة نصوص السلايدات من الفيديو (OCR)',
+                      () =>
+                        extractTextsFromVideoSlides(mediaDir, rawFrames, {
+                          onProgress: async (done, count) => {
+                            await setStatus(id, {
+                              stage: `بقرأ نصوص السلايدات من الفيديو (${done}/${count})`,
+                              progress: 12 + Math.round((done / Math.max(1, count)) * 4),
+                            });
+                          },
+                        }),
+                      { trackGemini: true, note: (res) => `${res.frames.length} سلايد` }
+                    );
                     videoFrames = ocr.frames;
                     workingTexts = ocr.slideTexts;
                     slideAssets = ocr.slideAssets;
@@ -1125,7 +1331,12 @@ async function processLecture(
               await fsp.mkdir(chunkDir, { recursive: true });
               // Adaptive smart slicing (4–5 min chunks with overlap) protects 1–2+ hour lectures from drift & truncation.
               const chunkTarget = chooseTargetChunkSeconds(total);
-              chunks = await splitChunks(clean, chunkDir, total, chunkTarget);
+              chunks = await runMeasuredStage(
+                'chunk_split',
+                'تقطيع الصوت إلى أجزاء',
+                () => splitChunks(clean, chunkDir, total, chunkTarget),
+                { note: (arr) => `${arr.length} أجزاء` }
+              );
               await fsp.rm(clean, { force: true });
               await writeJsonAtomic(chunksMetaFile, chunks);
             }
@@ -1161,31 +1372,46 @@ async function processLecture(
 
             let retriedChunks = 0;
             let cacheWriteChain: Promise<void> = Promise.resolve();
-            segments = await transcribeChunks(chunks, {
-              language: params.language,
-              terms: hasSlides ? extractTerms(workingTexts) : '',
-              contextHint: params.title,
-              cachedByIndex,
-              onQualityEvent: (evt) => {
-                if (evt.retried) retriedChunks += 1;
-              },
-              onChunkComplete: async (idx, chunkSegs) => {
-                cachedByIndex[idx] = chunkSegs;
-                const snapshot = {
-                  chunkCount: chunks!.length,
-                  segmentsByIndex: { ...cachedByIndex },
-                };
-                cacheWriteChain = cacheWriteChain
-                  .then(() => writeJsonAtomic(cacheFile, snapshot))
-                  .catch(() => {});
-                await cacheWriteChain;
-              },
-              onProgress: (done, count) =>
-                setStatus(id, {
-                  stage: `بفرّغ الكلام (${done}/${count})`,
-                  progress: 16 + Math.round((done / count) * 44),
+            segments = await runMeasuredStage(
+              'transcribe',
+              'تفريغ الصوت (إجمالي المقاطع)',
+              () =>
+                transcribeChunks(chunks!, {
+                  language: params.language,
+                  terms: hasSlides ? extractTerms(workingTexts) : '',
+                  contextHint: params.title,
+                  cachedByIndex,
+                  onQualityEvent: (evt) => {
+                    if (evt.retried) retriedChunks += 1;
+                  },
+                  onChunkMetrics: (metric) => {
+                    chunkTimings.push(metric);
+                    if (metric.model && metric.model !== 'cached' && metric.model !== 'silence-skip' && metric.model !== 'none') {
+                      allModels.add(metric.model);
+                    }
+                  },
+                  onChunkComplete: async (idx, chunkSegs) => {
+                    cachedByIndex[idx] = chunkSegs;
+                    const snapshot = {
+                      chunkCount: chunks!.length,
+                      segmentsByIndex: { ...cachedByIndex },
+                    };
+                    cacheWriteChain = cacheWriteChain
+                      .then(() => writeJsonAtomic(cacheFile, snapshot))
+                      .catch(() => {});
+                    await cacheWriteChain;
+                  },
+                  onProgress: (done, count) =>
+                    setStatus(id, {
+                      stage: `بفرّغ الكلام (${done}/${count})`,
+                      progress: 16 + Math.round((done / count) * 44),
+                    }),
                 }),
-            });
+              {
+                trackGemini: true,
+                note: (segs) => `${chunks!.length} أجزاء · ${segs.length} سطر`,
+              }
+            );
             await writeJsonAtomic(path.join(dir, 'retriedChunks.json'), { retriedChunks }).catch(() => {});
 
             if (segments.length) {
@@ -1204,13 +1430,19 @@ async function processLecture(
 
         // If PowerPoint also has embedded videos/audio, transcribe them into matching slide notes for richer summaries.
         if (slideAssets && (embeddedVideoCount > 0 || embeddedAudioCount > 0)) {
-        const emb = await transcribeEmbeddedMedia(
-          dir,
-          slideAssets,
-          params.language,
-          extractTerms(workingTexts),
-          params.title,
-          async (stage, progress) => setStatus(id, { stage, progress: Math.min(61, progress) })
+        const emb = await runMeasuredStage(
+          'embedded_media',
+          'تفريغ الفيديوهات/الصوت المدمج في السلايدات',
+          () =>
+            transcribeEmbeddedMedia(
+              dir,
+              slideAssets!,
+              params.language,
+              extractTerms(workingTexts),
+              params.title,
+              async (stage, progress) => setStatus(id, { stage, progress: Math.min(61, progress) })
+            ),
+          { trackGemini: true }
         );
         for (const [slideNum, text] of emb.notesBySlide.entries()) {
           const idx = slideNum - 1;
@@ -1228,12 +1460,18 @@ async function processLecture(
         const synced = alignSegmentsByVideoTimestamps(segments, videoFrames);
         analyzed = MOCK
           ? synced
-          : await annotateVideoSegments(synced, workingTexts, {
-              onProgress: (done, count) =>
-                setStatus(id, {
-                  progress: 66 + Math.round((done / Math.max(1, count)) * 16),
+          : await runMeasuredStage(
+              'alignment',
+              'ربط الكلام بتوقيت سلايدات الفيديو',
+              () =>
+                annotateVideoSegments(synced, workingTexts, {
+                  onProgress: (done, count) =>
+                    setStatus(id, {
+                      progress: 66 + Math.round((done / Math.max(1, count)) * 16),
+                    }),
                 }),
-            });
+              { trackGemini: true, note: (res) => `${res.length} سطر` }
+            );
       } else if (hasSlides) {
         await setStatus(id, {
           stage: 'بربط الكلام بالسلايدات وبصحّح المصطلحات',
@@ -1241,12 +1479,18 @@ async function processLecture(
         });
         analyzed = MOCK
           ? mockAnalyze(segments, workingTexts)
-          : await analyzeSegments(segments, workingTexts, {
-              onProgress: (done, count) =>
-                setStatus(id, {
-                  progress: 62 + Math.round((done / count) * 20),
+          : await runMeasuredStage(
+              'alignment',
+              'ربط الكلام بالسلايدات',
+              () =>
+                analyzeSegments(segments!, workingTexts, {
+                  onProgress: (done, count) =>
+                    setStatus(id, {
+                      progress: 62 + Math.round((done / count) * 20),
+                    }),
                 }),
-            });
+              { trackGemini: true, note: (res) => `${res.length} سطر` }
+            );
       } else {
         await setStatus(id, {
           stage: 'بقسّم المحاضرة لمحاور واضحة وبصحّح المصطلحات',
@@ -1254,12 +1498,18 @@ async function processLecture(
         });
         const grouped = MOCK
           ? mockAnalyzeAudioOnly(segments)
-          : await analyzeAudioOnly(segments, {
-              onProgress: (done, count) =>
-                setStatus(id, {
-                  progress: 62 + Math.round((done / count) * 20),
+          : await runMeasuredStage(
+              'alignment',
+              'تقسيم المحاضرة إلى محاور',
+              () =>
+                analyzeAudioOnly(segments!, {
+                  onProgress: (done, count) =>
+                    setStatus(id, {
+                      progress: 62 + Math.round((done / count) * 20),
+                    }),
                 }),
-            });
+              { trackGemini: true, note: (res) => `${res.topicTitles.length} محور` }
+            );
           analyzed = grouped.segments;
           workingTexts = grouped.topicTitles;
           await writeJsonAtomic(path.join(dir, 'slideTexts.json'), workingTexts);
@@ -1268,13 +1518,19 @@ async function processLecture(
       }
     } else if (slideAssets && (embeddedVideoCount > 0 || embeddedAudioCount > 0)) {
       // Slides-only PowerPoint WITH embedded videos/audio: transcribe embedded clips directly!
-      const emb = await transcribeEmbeddedMedia(
-        dir,
-        slideAssets,
-        params.language,
-        extractTerms(workingTexts),
-        params.title,
-        async (stage, progress) => setStatus(id, { stage, progress })
+      const emb = await runMeasuredStage(
+        'embedded_media',
+        'تفريغ الفيديوهات/الصوت المدمج في السلايدات',
+        () =>
+          transcribeEmbeddedMedia(
+            dir,
+            slideAssets!,
+            params.language,
+            extractTerms(workingTexts),
+            params.title,
+            async (stage, progress) => setStatus(id, { stage, progress })
+          ),
+        { trackGemini: true }
       );
       analyzed = emb.embeddedSegments;
       for (const [slideNum, text] of emb.notesBySlide.entries()) {
@@ -1297,10 +1553,30 @@ async function processLecture(
         stage: 'بظبّط كتابة المصطلحات الإنجليزية',
         progress: params.hasAudio ? 82 : 50,
       });
-      const norm = await normalizeEnglishTermsInSegments(analyzed, workingTexts, {
-        terms: hasSlides ? extractTerms(workingTexts, 3200) : '',
-        maxPasses: 2,
-      });
+      const norm = await runMeasuredStage(
+        'terminology',
+        'تصحيح المصطلحات الإنجليزية',
+        () =>
+          normalizeEnglishTermsInSegments(analyzed, workingTexts, {
+            terms: hasSlides ? extractTerms(workingTexts, 3200) : '',
+            maxPasses: 2,
+          }),
+        {
+          trackGemini: true,
+          note: (r) => {
+            const p2 =
+              typeof r.pass2Lines === 'number' && typeof r.totalLines === 'number'
+                ? `ج2: ${r.pass2Lines}/${r.totalLines} سطر`
+                : undefined;
+            const fixed = `${r.fixedCount} سطر معدّل`;
+            return p2 ? `${fixed} · ${p2}` : fixed;
+          },
+        }
+      );
+      terminologyPass1Ms = norm.pass1Ms;
+      terminologyPass2Ms = norm.pass2Ms;
+      terminologyPass2Lines = norm.pass2Lines;
+      terminologyTotalLines = norm.totalLines;
       if (norm.fixedCount > 0) {
         analyzed = norm.segments;
         if (params.hasAudio) {
@@ -1308,37 +1584,6 @@ async function processLecture(
         }
       }
     }
-
-    await setStatus(id, {
-      stage: hasSlides
-        ? 'بعمل ملخص منظم وواضح لكل سلايد'
-        : 'بعمل ملخص منظم وواضح لكل محور',
-      progress: params.hasAudio ? 84 : 52,
-    });
-
-    const summaryBase = params.hasAudio ? 84 : 52;
-    const summarySpan = params.hasAudio ? 13 : 44;
-    const [slideSummaries, overview] = await Promise.all([
-      MOCK
-        ? Promise.resolve(
-            mockSlideSummaries(
-              analyzed,
-              workingTexts.length,
-              sectionMode,
-              hasSlides ? undefined : workingTexts
-            )
-          )
-        : generateSlideSummaries(analyzed, workingTexts, {
-            sectionMode,
-            onProgress: (done, count) =>
-              setStatus(id, {
-                progress: summaryBase + Math.round((done / Math.max(1, count)) * summarySpan),
-              }),
-          }),
-      MOCK
-        ? Promise.resolve(mockOverview(params.title, sectionMode))
-        : generateLectureOverview(params.title, [], analyzed, sectionMode, workingTexts),
-    ]);
 
     const finalCount = Math.max(1, workingTexts.length);
     let savedRetriedChunks = 0;
@@ -1348,6 +1593,165 @@ async function processLecture(
     } catch {
       savedRetriedChunks = 0;
     }
+
+    // Stream transcript IMMEDIATELY to the student as soon as audio transcription + alignment + terminology finish!
+    if (params.hasAudio && analyzed.length > 0) {
+      transcriptReadyMs = Date.now() - pipelineStartMs;
+      const preliminaryQuality = computeExtractionQuality({
+        hasAudio: params.hasAudio,
+        hasSlides,
+        duration: total,
+        slideTexts: workingTexts,
+        segments: analyzed,
+        summaries: [],
+        retriedChunks: savedRetriedChunks,
+      });
+      const preliminaryResult: LectureResult = {
+        duration: total,
+        slideCount: finalCount,
+        sectionMode,
+        ...(slidesSourceType ? { slidesSourceType } : {}),
+        ...(embeddedVideoCount > 0 ? { embeddedVideoCount } : {}),
+        ...(embeddedAudioCount > 0 ? { embeddedAudioCount } : {}),
+        hasAudio: params.hasAudio,
+        hasSlides,
+        ...(warnings.length ? { warnings } : {}),
+        ...(slideAssets ? { slideAssets } : {}),
+        segments: analyzed,
+        slideSummaries: [],
+        quality: preliminaryQuality,
+        summariesStatus: 'generating',
+        timing: buildTimingSnapshot(),
+      };
+      await writeJsonAtomic(path.join(dir, 'result.json'), preliminaryResult);
+      transcriptExposed = true;
+      await setStatus(id, {
+        status: 'done',
+        summariesStatus: 'generating',
+        summariesStartedAt: new Date().toISOString(),
+        stage: hasSlides
+          ? 'التفريغ جاهز — جاري تجهيز ملخصات السلايدات في الخلفية'
+          : 'التفريغ جاهز — جاري تجهيز ملخصات المحاور في الخلفية',
+        progress: 84,
+        slideCount: finalCount,
+        sectionMode,
+        ...(slidesSourceType ? { slidesSourceType } : {}),
+        ...(embeddedVideoCount > 0 ? { embeddedVideoCount } : {}),
+        ...(embeddedAudioCount > 0 ? { embeddedAudioCount } : {}),
+        hasAudio: params.hasAudio,
+        hasSlides,
+        hasTranscript: true,
+        importantCount: analyzed.filter((s) => s.important).length,
+        hasSummaries: false,
+        timing: buildTimingSnapshot(),
+      });
+    } else {
+      await setStatus(id, {
+        stage: hasSlides
+          ? 'بعمل ملخص منظم وواضح لكل سلايد'
+          : 'بعمل ملخص منظم وواضح لكل محور',
+        progress: params.hasAudio ? 84 : 52,
+      });
+    }
+
+    const summaryBase = params.hasAudio ? 84 : 52;
+    const summarySpan = params.hasAudio ? 13 : 44;
+    let slideSummaries: SlideSummary[] = [];
+    let overview = '';
+    let summariesFailed = false;
+
+    const generateSummariesAndOverview = async () => {
+      const sumTask = MOCK
+        ? Promise.resolve(
+            mockSlideSummaries(
+              analyzed,
+              workingTexts.length,
+              sectionMode,
+              hasSlides ? undefined : workingTexts
+            )
+          )
+        : runMeasuredStage(
+            'summaries',
+            'توليد ملخصات السلايدات/المحاور',
+            () =>
+              generateSlideSummaries(analyzed, workingTexts, {
+                sectionMode,
+                onProgress: (done, count) =>
+                  setStatus(id, {
+                    progress: summaryBase + Math.round((done / Math.max(1, count)) * summarySpan),
+                  }),
+              }),
+            { trackGemini: true, note: (res) => `${res.length} ملخص` }
+          );
+      const ovTask = MOCK
+        ? Promise.resolve(mockOverview(params.title, sectionMode))
+        : runMeasuredStage(
+            'overview',
+            'توليد النظرة العامة للمحاضرة',
+            () => generateLectureOverview(params.title, [], analyzed, sectionMode, workingTexts),
+            { trackGemini: true }
+          );
+      return Promise.all([sumTask, ovTask]);
+    };
+
+    try {
+      [slideSummaries, overview] = await generateSummariesAndOverview();
+    } catch (sumErr) {
+      if (!transcriptExposed) {
+        // Retry once transparently before failing the whole job
+        await new Promise((r) => setTimeout(r, 2500));
+        [slideSummaries, overview] = await generateSummariesAndOverview();
+      } else {
+        try {
+          console.warn(
+            `[summaries-bg:${id}] retrying once after transient error:`,
+            sumErr instanceof Error ? sumErr.message : sumErr
+          );
+          await setStatus(id, {
+            stage: 'بإعادة محاولة تجهيز الملخصات تلقائياً…',
+          });
+          await new Promise((r) => setTimeout(r, 2500));
+          [slideSummaries, overview] = await generateSummariesAndOverview();
+        } catch (retryErr) {
+          summariesFailed = true;
+          const sumMsg = retryErr instanceof Error ? retryErr.message : String(retryErr);
+          console.warn(`[summaries-bg:${id}]`, sumMsg);
+          warnings.push('التفريغ جاهز ومحفوظ، لكن تعذّر استكمال الملخصات تلقائياً بسبب ضغط مؤقت.');
+        }
+      }
+    }
+
+    if (
+      params.autoTitlePending &&
+      (overview || workingTexts.some((t) => String(t || '').trim()) || analyzed.length > 0)
+    ) {
+      try {
+        if (MOCK) {
+          finalTitle =
+            (overview || '')
+              .split(/[.!،\n]/)[0]
+              .trim()
+              .slice(0, 72) || params.title;
+        } else {
+          finalTitle = await runMeasuredStage(
+            'auto_title',
+            'اقتراح عنوان المحاضرة',
+            () =>
+              suggestLectureTitle({
+                overview,
+                slideTexts: workingTexts,
+                segments: analyzed,
+                fallbackName: '',
+                language: params.language,
+              }),
+            { trackGemini: true }
+          );
+        }
+      } catch (titleErr) {
+        console.warn(`[auto-title:${id}]`, titleErr instanceof Error ? titleErr.message : titleErr);
+      }
+    }
+
     const quality = computeExtractionQuality({
       hasAudio: params.hasAudio,
       hasSlides,
@@ -1357,7 +1761,20 @@ async function processLecture(
       summaries: slideSummaries,
       retriedChunks: savedRetriedChunks,
     });
+    const finalTiming = buildTimingSnapshot();
+
+    // Preserve any user notes/edits/studyKit created while summaries ran in the background.
+    let existingResult: Partial<LectureResult> = {};
+    if (transcriptExposed && fs.existsSync(path.join(dir, 'result.json'))) {
+      try {
+        existingResult = await readJson<LectureResult>(path.join(dir, 'result.json'));
+      } catch {
+        existingResult = {};
+      }
+    }
+
     const result: LectureResult = {
+      ...existingResult,
       duration: total,
       slideCount: finalCount,
       sectionMode,
@@ -1366,12 +1783,14 @@ async function processLecture(
       ...(embeddedAudioCount > 0 ? { embeddedAudioCount } : {}),
       hasAudio: params.hasAudio,
       hasSlides,
-      ...(overview ? { overview } : {}),
+      ...(overview ? { overview } : existingResult.overview ? { overview: existingResult.overview } : {}),
       ...(warnings.length ? { warnings } : {}),
-      ...(slideAssets ? { slideAssets } : {}),
-      segments: analyzed,
+      ...(slideAssets ? { slideAssets } : existingResult.slideAssets ? { slideAssets: existingResult.slideAssets } : {}),
+      segments: Array.isArray(existingResult.segments) && existingResult.segments.length > 0 ? existingResult.segments : analyzed,
       slideSummaries,
       quality,
+      summariesStatus: summariesFailed ? 'failed' : 'done',
+      timing: finalTiming,
     };
     await writeJsonAtomic(path.join(dir, 'result.json'), result);
     await Promise.all([
@@ -1379,33 +1798,17 @@ async function processLecture(
       fsp.rm(path.join(dir, 'analyzed.json'), { force: true }).catch(() => {}),
       fsp.rm(path.join(dir, 'retriedChunks.json'), { force: true }).catch(() => {}),
     ]);
-    if (params.autoTitlePending) {
-      try {
-        if (MOCK) {
-          finalTitle =
-            (overview || '')
-              .split(/[.!،\n]/)[0]
-              .trim()
-              .slice(0, 72) || params.title;
-        } else {
-          finalTitle = await suggestLectureTitle({
-            overview,
-            slideTexts: workingTexts,
-            segments: analyzed,
-            fallbackName: params.slidesOriginalName || params.mediaOriginalName || params.title,
-            language: params.language,
-          });
-        }
-      } catch (titleErr) {
-        console.warn(`[auto-title:${id}]`, titleErr instanceof Error ? titleErr.message : titleErr);
-      }
-    }
+
+    console.log(
+      `[timing:${id}] totalMs=${finalTiming.totalMs} transcriptReadyMs=${finalTiming.transcriptReadyMs ?? 'na'} driveUploadMs=${finalTiming.driveUploadMs ?? 'na'} chunks=${finalTiming.chunks.length} retries=${finalTiming.totalRetries} r429=${finalTiming.total429} timeouts=${finalTiming.totalTimeouts} models=${finalTiming.modelsUsed.join(',') || 'none'} p2=${finalTiming.terminologyPass2Lines ?? 'na'}/${finalTiming.terminologyTotalLines ?? 'na'}`
+    );
 
     await setStatus(id, {
       status: 'done',
+      summariesStatus: summariesFailed ? 'failed' : 'done',
       title: finalTitle,
       autoTitlePending: false,
-      stage: 'جاهزة',
+      stage: summariesFailed ? 'التفريغ جاهز (تعذّرت الملخصات مؤقتاً)' : 'جاهزة',
       progress: 100,
       slideCount: finalCount,
       sectionMode,
@@ -1414,13 +1817,24 @@ async function processLecture(
       ...(embeddedAudioCount > 0 ? { embeddedAudioCount } : {}),
       hasAudio: params.hasAudio,
       hasSlides,
-      importantCount: analyzed.filter((s) => s.important).length,
+      hasTranscript: result.segments.length > 0,
+      importantCount: result.segments.filter((s) => s.important).length,
       hasSummaries: slideSummaries.length > 0,
+      timing: finalTiming,
     });
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     console.error(`[lecture:${id}]`, message);
-    await setStatus(id, { status: 'failed', error: message });
+    if (transcriptExposed) {
+      await setStatus(id, {
+        status: 'done',
+        summariesStatus: 'failed',
+        stage: 'التفريغ جاهز (تعذّرت الملخصات مؤقتاً)',
+        timing: buildTimingSnapshot(),
+      });
+    } else {
+      await setStatus(id, { status: 'failed', error: message, timing: buildTimingSnapshot() });
+    }
   } finally {
     await Promise.all([
       params.mediaPath ? fsp.rm(params.mediaPath, { force: true }).catch(() => {}) : Promise.resolve(),
@@ -1748,6 +2162,8 @@ async function finalizeAndQueueLecture(params: {
   slidesMime?: string;
   slideTextsInput: unknown;
   extractVideoSlides?: boolean;
+  requestedLectureId?: string;
+  driveUploadMs?: number;
 }): Promise<string> {
   if (!MOCK && !process.env.GEMINI_API_KEY) {
     throw Object.assign(
@@ -1764,17 +2180,32 @@ async function finalizeAndQueueLecture(params: {
     );
   }
   const rawTitleClean = String(params.rawTitle || '').trim().slice(0, 120);
-  const autoTitlePending = !rawTitleClean;
-  const requiredTitle =
-    rawTitleClean ||
-    deriveFallbackTitle(params.slidesOriginalName || params.mediaOriginalName);
+  const autoTitlePending = isFilenameOrPlaceholderTitle(rawTitleClean, [
+    params.slidesOriginalName,
+    params.mediaOriginalName,
+  ]);
+  const requiredTitle = autoTitlePending
+    ? deriveFallbackTitle(params.slidesOriginalName || params.mediaOriginalName)
+    : rawTitleClean;
 
   let normalizedSlides: string[] = [];
   let slidesSourceType: SlidesSourceType | undefined;
   let slidesFilePath: string | undefined;
   let slidesOriginalName: string | undefined;
 
-  const id = crypto.randomBytes(6).toString('hex');
+  let id: string;
+  if (params.requestedLectureId !== undefined) {
+    const candidate = String(params.requestedLectureId).trim().toLowerCase();
+    if (!/^[a-f0-9]{12}$/.test(candidate)) {
+      throw Object.assign(new Error('معرّف المحاضرة غير صالح.'), { status: 400 });
+    }
+    if (fs.existsSync(statusPath(candidate))) {
+      throw Object.assign(new Error('معرّف المحاضرة مستخدم بالفعل.'), { status: 409 });
+    }
+    id = candidate;
+  } else {
+    id = crypto.randomBytes(6).toString('hex');
+  }
   const dir = path.join(LECTURES_DIR, id);
   await fsp.mkdir(dir, { recursive: true });
 
@@ -1866,31 +2297,31 @@ async function finalizeAndQueueLecture(params: {
       hasAudio,
       hasSlides,
       language,
+      ...(typeof params.driveUploadMs === 'number' && params.driveUploadMs >= 0
+        ? { driveUploadMs: Math.round(params.driveUploadMs) }
+        : {}),
       ...(MOCK ? { demo: true } : {}),
     };
     await setStatus(id, meta);
 
-    queue = queue
-      .then(() =>
-        processLecture(id, {
-          title,
-          mediaPath,
-          mediaOriginalName: params.mediaOriginalName,
-          mediaMime: params.mediaMime,
-          slidesFilePath,
-          slidesOriginalName,
-          slidesSourceType,
-          language,
-          slideTexts: normalizedSlides,
-          hasAudio,
-          hasSlides,
-          extractVideoSlides: params.extractVideoSlides !== false,
-          autoTitlePending,
-        })
-      )
-      .catch((err) => {
-        console.error(`[queue:${id}]`, err);
-      });
+    enqueueLecture(id, () =>
+      processLecture(id, {
+        title,
+        mediaPath,
+        mediaOriginalName: params.mediaOriginalName,
+        mediaMime: params.mediaMime,
+        slidesFilePath,
+        slidesOriginalName,
+        slidesSourceType,
+        language,
+        slideTexts: normalizedSlides,
+        hasAudio,
+        hasSlides,
+        extractVideoSlides: params.extractVideoSlides !== false,
+        autoTitlePending,
+        driveUploadMs: params.driveUploadMs,
+      })
+    );
     return id;
   } catch (e) {
     await fsp.rm(dir, { recursive: true, force: true }).catch(() => {});
@@ -1973,6 +2404,29 @@ app.post('/api/uploads/init', async (req, res) => {
       slideTexts = req.body.slideTexts.map((t: unknown) => String(t || ''));
     }
 
+    let requestedLectureId: string | undefined;
+    if (req.body?.lectureId !== undefined && req.body?.lectureId !== null && String(req.body.lectureId).trim() !== '') {
+      const candidate = String(req.body.lectureId).trim().toLowerCase();
+      if (!/^[a-f0-9]{12}$/.test(candidate)) {
+        res.status(400).json({ error: 'معرّف المحاضرة غير صالح.' });
+        return;
+      }
+      if (fs.existsSync(statusPath(candidate))) {
+        res.status(409).json({ error: 'معرّف المحاضرة مستخدم بالفعل.' });
+        return;
+      }
+      requestedLectureId = candidate;
+    }
+
+    const rawDriveUploadMs = req.body?.driveUploadMs;
+    const driveUploadMs =
+      typeof rawDriveUploadMs === 'number' &&
+      Number.isFinite(rawDriveUploadMs) &&
+      rawDriveUploadMs >= 0 &&
+      rawDriveUploadMs <= 3600000
+        ? Math.round(rawDriveUploadMs)
+        : undefined;
+
     const rawLang = String(req.body?.language || 'auto');
     const language: LectureLanguage = rawLang === 'ar' || rawLang === 'en' ? rawLang : 'auto';
     const session = await uploadManager.createSession({
@@ -1982,6 +2436,8 @@ app.post('/api/uploads/init', async (req, res) => {
       language,
       slideTexts,
       extractVideoSlides: req.body?.extractVideoSlides !== false,
+      lectureId: requestedLectureId,
+      driveUploadMs,
       media: mediaSpec,
       slides: slidesSpec,
     });
@@ -2051,6 +2507,8 @@ app.post('/api/uploads/:uploadId/complete', async (req, res) => {
       slidesMime: session.slides?.type,
       slideTextsInput: session.slideTexts,
       extractVideoSlides: session.extractVideoSlides !== false,
+      requestedLectureId: session.lectureId,
+      driveUploadMs: session.driveUploadMs,
     });
     await uploadManager.removeSession(session.id);
     res.json({ id });
@@ -2211,23 +2669,19 @@ app.post('/api/uploads/:uploadId/reprocess-video/:id', async (req, res) => {
     await setStatus(id, updatedMeta);
     await uploadManager.removeSession(session.id);
 
-    queue = queue
-      .then(() =>
-        processLecture(id, {
-          title,
-          mediaPath,
-          mediaOriginalName: session.media?.name,
-          mediaMime: session.media?.type,
-          language,
-          slideTexts: [],
-          hasAudio: true,
-          hasSlides: false,
-          extractVideoSlides: true,
-        })
-      )
-      .catch((err) => {
-        console.error(`[queue:${id}]`, err);
-      });
+    enqueueLecture(id, () =>
+      processLecture(id, {
+        title,
+        mediaPath,
+        mediaOriginalName: session.media?.name,
+        mediaMime: session.media?.type,
+        language,
+        slideTexts: [],
+        hasAudio: true,
+        hasSlides: false,
+        extractVideoSlides: true,
+      })
+    );
     res.json({ ok: true, id });
   } catch (e) {
     session.completing = false;
@@ -2425,23 +2879,19 @@ app.post('/api/lectures/:id/retry', async (req, res) => {
       progress: 3,
       error: undefined,
     });
-    queue = queue
-      .then(() =>
-        processLecture(req.params.id, {
-          title: meta.title,
-          slidesFilePath: savedPpt,
-          slidesOriginalName: savedPpt ? path.basename(savedPpt) : undefined,
-          slidesSourceType: meta.slidesSourceType,
-          language,
-          slideTexts,
-          hasAudio,
-          hasSlides,
-          reuseAudio: true,
-        })
-      )
-      .catch((err) => {
-        console.error(`[queue:${req.params.id}]`, err);
-      });
+    enqueueLecture(req.params.id, () =>
+      processLecture(req.params.id, {
+        title: meta.title,
+        slidesFilePath: savedPpt,
+        slidesOriginalName: savedPpt ? path.basename(savedPpt) : undefined,
+        slidesSourceType: meta.slidesSourceType,
+        language,
+        slideTexts,
+        hasAudio,
+        hasSlides,
+        reuseAudio: true,
+      })
+    );
     res.json({ ok: true });
   } catch (err) {
     const message = err instanceof Error ? err.message : 'فشل إعادة المحاولة';
@@ -2679,11 +3129,307 @@ app.post('/api/lectures/:id/summarize', async (req, res) => {
       summaries: slideSummaries,
       retriedChunks: result.quality?.retriedChunks || 0,
     });
+    result.summariesStatus = slideSummaries.length > 0 ? 'done' : 'failed';
     await writeJsonAtomic(resultPath, result);
-    await setStatus(req.params.id, { hasSummaries: slideSummaries.length > 0 });
+    await setStatus(req.params.id, {
+      hasSummaries: slideSummaries.length > 0,
+      summariesStatus: slideSummaries.length > 0 ? 'done' : 'failed',
+      stage: slideSummaries.length > 0 ? 'اكتملت المعالجة' : 'التفريغ جاهز (تعذّر توليد الملخصات)',
+      progress: 100,
+    });
     res.json({ slideSummaries, overview, quality: result.quality });
   } catch (err) {
     const message = err instanceof Error ? err.message : 'فشل توليد الملخص';
+    res.status(500).json({ error: message });
+  }
+});
+
+app.post('/api/lectures/:id/ask', async (req, res) => {
+  const user = await requireAuth(req, res);
+  if (!user) return;
+  const question = String(req.body?.question || '').trim();
+  if (question.length < 2 || question.length > 600) {
+    res.status(400).json({ error: 'اكتب سؤال واضح بين حرفين و600 حرف.' });
+    return;
+  }
+  const rawHistory = Array.isArray(req.body?.history) ? req.body.history : [];
+  const history = rawHistory
+    .slice(-6)
+    .filter(
+      (h: unknown): h is { role: 'user' | 'assistant'; text: string } =>
+        Boolean(h) &&
+        typeof h === 'object' &&
+        ((h as { role?: unknown }).role === 'user' || (h as { role?: unknown }).role === 'assistant') &&
+        typeof (h as { text?: unknown }).text === 'string'
+    )
+    .map((h: { role: 'user' | 'assistant'; text: string }) => ({
+      role: h.role,
+      text: h.text.trim().slice(0, 400),
+    }))
+    .filter((h: { text: string }) => h.text.length > 0);
+
+  const dir = safeLectureDir(req.params.id);
+  let lectureTitle = 'المحاضرة';
+  let sectionMode: SectionMode = 'slides';
+  let slideCount = 1;
+  let segments: AnalyzedSegment[] = [];
+  let slideSummaries: SlideSummary[] = [];
+  let slideTexts: string[] = [];
+
+  try {
+    let loadedFromDisk = false;
+    if (dir && fs.existsSync(statusPath(req.params.id))) {
+      const meta = await readJson<LectureMeta>(statusPath(req.params.id));
+      if (!canAccessLecture(meta, user)) {
+        res.status(404).json({ error: 'المحاضرة مش موجودة' });
+        return;
+      }
+      const resultPath = path.join(dir, 'result.json');
+      if (fs.existsSync(resultPath)) {
+        const result = await readJson<LectureResult>(resultPath);
+        lectureTitle = meta.title || lectureTitle;
+        sectionMode = result.sectionMode || meta.sectionMode || 'slides';
+        slideCount = Math.max(1, result.slideCount || meta.slideCount || 1);
+        segments = Array.isArray(result.segments) ? result.segments : [];
+        slideSummaries = Array.isArray(result.slideSummaries) ? result.slideSummaries : [];
+        try {
+          slideTexts = await readJson<string[]>(path.join(dir, 'slideTexts.json'));
+        } catch {
+          slideTexts = Array.from({ length: slideCount }, () => '');
+        }
+        loadedFromDisk = true;
+      }
+    }
+
+    if (!loadedFromDisk) {
+      // Allow cloud-synced lectures viewed after server restart to pass bounded context.
+      const ctx = req.body?.context;
+      if (!ctx || typeof ctx !== 'object') {
+        res.status(404).json({ error: 'محتوى المحاضرة مش متاح حالياً على السيرفر.' });
+        return;
+      }
+      lectureTitle = String(ctx.title || lectureTitle).slice(0, 140);
+      sectionMode = ctx.sectionMode === 'topics' ? 'topics' : 'slides';
+      slideCount = Math.max(1, Math.min(400, Number(ctx.slideCount || 1)));
+      segments = Array.isArray(ctx.segments) ? ctx.segments.slice(0, 500) : [];
+      slideSummaries = Array.isArray(ctx.slideSummaries) ? ctx.slideSummaries.slice(0, 200) : [];
+      slideTexts = Array.isArray(ctx.slideTexts)
+        ? ctx.slideTexts.slice(0, 200).map((t: unknown) => String(t || '').slice(0, 800))
+        : [];
+    }
+
+    if (!segments.length && !slideSummaries.length && !slideTexts.some((t) => t.trim())) {
+      res.status(400).json({ error: 'مفيش تفريغ أو ملخصات كافية للإجابة عن السؤال.' });
+      return;
+    }
+
+    if (MOCK) {
+      const firstSeg = segments[0];
+      res.json({
+        answer: `بحسب محتوى المحاضرة (${lectureTitle}): دي إجابة تجريبية لسؤالك «${question}» مربوطة ببداية الشرح.`,
+        foundInLecture: true,
+        citations: [
+          {
+            slide: firstSeg?.slide || 1,
+            startSec: Math.round(firstSeg?.start || 0),
+            label: firstSeg ? 'بداية النقطة في الشرح' : 'محتوى السلايد',
+          },
+        ],
+      });
+      return;
+    }
+
+    const qa = await answerLectureQuestion({
+      question,
+      lectureTitle,
+      sectionMode,
+      slideCount,
+      segments,
+      slideSummaries,
+      slideTexts,
+      history,
+    });
+    res.json(qa);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'تعذّر الإجابة عن السؤال حالياً.';
+    res.status(500).json({ error: message });
+  }
+});
+
+app.post('/api/courses/ask', async (req, res) => {
+  const user = await requireAuth(req, res);
+  if (!user) return;
+  const courseName = normalizeCourse(req.body?.course);
+  const question = String(req.body?.question || '').trim();
+  if (!courseName) {
+    res.status(400).json({ error: 'اسم المادة مطلوب.' });
+    return;
+  }
+  if (question.length < 2 || question.length > 600) {
+    res.status(400).json({ error: 'اكتب سؤال واضح بين حرفين و600 حرف.' });
+    return;
+  }
+
+  const rawHistory = Array.isArray(req.body?.history) ? req.body.history : [];
+  const history = rawHistory
+    .slice(-6)
+    .filter(
+      (h: unknown): h is { role: 'user' | 'assistant'; text: string } =>
+        Boolean(h) &&
+        typeof h === 'object' &&
+        ((h as { role?: unknown }).role === 'user' || (h as { role?: unknown }).role === 'assistant') &&
+        typeof (h as { text?: unknown }).text === 'string'
+    )
+    .map((h: { role: 'user' | 'assistant'; text: string }) => ({
+      role: h.role,
+      text: h.text.trim().slice(0, 400),
+    }))
+    .filter((h: { text: string }) => h.text.length > 0);
+
+  try {
+    const lectures: CourseQaLectureInput[] = [];
+    const seenIds = new Set<string>();
+
+    // 1. Load accessible ready lectures for this course directly from server disk.
+    const entries = await fsp.readdir(LECTURES_DIR).catch(() => [] as string[]);
+    for (const entry of entries) {
+      if (!validId(entry) || lectures.length >= 40) continue;
+      const dir = safeLectureDir(entry);
+      if (!dir) continue;
+      const sPath = statusPath(entry);
+      const rPath = path.join(dir, 'result.json');
+      if (!fs.existsSync(sPath) || !fs.existsSync(rPath)) continue;
+      try {
+        const meta = await readJson<LectureMeta>(sPath);
+        if (!canAccessLecture(meta, user)) continue;
+        if (meta.status !== 'done') continue;
+        if (normalizeCourse(meta.course) !== courseName) continue;
+        const result = await readJson<LectureResult>(rPath);
+        const slideCount = Math.max(1, result.slideCount || meta.slideCount || 1);
+        let slideTexts: string[] = [];
+        try {
+          slideTexts = await readJson<string[]>(path.join(dir, 'slideTexts.json'));
+        } catch {
+          slideTexts = Array.from({ length: slideCount }, () => '');
+        }
+        const segments = Array.isArray(result.segments) ? result.segments : [];
+        const slideSummaries = Array.isArray(result.slideSummaries) ? result.slideSummaries : [];
+        if (!segments.length && !slideSummaries.length && !slideTexts.some((t) => String(t || '').trim())) {
+          continue;
+        }
+        seenIds.add(entry);
+        lectures.push({
+          id: entry,
+          title: meta.title || 'محاضرة',
+          sectionMode: result.sectionMode || meta.sectionMode || 'slides',
+          slideCount,
+          hasAudio: Boolean(result.hasAudio ?? meta.hasAudio),
+          overview: typeof result.overview === 'string' ? result.overview.slice(0, 600) : undefined,
+          segments,
+          slideSummaries,
+          slideTexts,
+        });
+      } catch {
+        // skip unreadable lecture folder
+      }
+    }
+
+    // 2. Include bounded cloud-synced lectures sent by the authenticated client (e.g. after server restart).
+    const rawCloudLectures = Array.isArray(req.body?.cloudLectures) ? req.body.cloudLectures : [];
+    for (const raw of rawCloudLectures) {
+      if (lectures.length >= 40) break;
+      if (!raw || typeof raw !== 'object') continue;
+      const obj = raw as Record<string, unknown>;
+      const id = String(obj.id || '').trim();
+      if (!id || !/^[a-zA-Z0-9_\-]{6,64}$/.test(id) || seenIds.has(id)) continue;
+      const title = String(obj.title || 'محاضرة').trim().slice(0, 140);
+      const sectionMode: SectionMode = obj.sectionMode === 'topics' ? 'topics' : 'slides';
+      const slideCount = Math.max(1, Math.min(400, Number(obj.slideCount || 1)));
+      const hasAudio = Boolean(obj.hasAudio);
+      const overview = typeof obj.overview === 'string' ? obj.overview.slice(0, 600) : undefined;
+      const segments: AnalyzedSegment[] = Array.isArray(obj.segments)
+        ? obj.segments
+            .slice(0, 260)
+            .filter((s: unknown): s is Record<string, unknown> => Boolean(s) && typeof s === 'object')
+            .map((s) => ({
+              slide: Math.max(1, Math.min(slideCount, Number(s.slide || 1))),
+              start: Math.max(0, Number(s.start || 0)),
+              end: Math.max(0, Number(s.end || s.start || 0)),
+              text: String(s.text || '').slice(0, 320),
+              important: Boolean(s.important),
+            }))
+            .filter((s) => s.text.trim().length > 0)
+        : [];
+      const slideSummaries: SlideSummary[] = Array.isArray(obj.slideSummaries)
+        ? obj.slideSummaries
+            .slice(0, 150)
+            .filter((s: unknown): s is Record<string, unknown> => Boolean(s) && typeof s === 'object')
+            .map((s) => ({
+              slide: Math.max(1, Math.min(slideCount, Number(s.slide || 1))),
+              ...(s.title ? { title: String(s.title).slice(0, 140) } : {}),
+              ...(s.takeaway ? { takeaway: String(s.takeaway).slice(0, 320) } : {}),
+              bullets: Array.isArray(s.bullets)
+                ? s.bullets.slice(0, 5).map((b: unknown) => String(b || '').slice(0, 240))
+                : [],
+              ...(s.examTip ? { examTip: String(s.examTip).slice(0, 240) } : {}),
+            }))
+        : [];
+      const slideTexts: string[] = Array.isArray(obj.slideTexts)
+        ? obj.slideTexts.slice(0, 150).map((t: unknown) => String(t || '').slice(0, 400))
+        : [];
+      if (!segments.length && !slideSummaries.length && !slideTexts.some((t) => t.trim())) {
+        continue;
+      }
+      seenIds.add(id);
+      lectures.push({
+        id,
+        title,
+        sectionMode,
+        slideCount,
+        hasAudio,
+        overview,
+        segments,
+        slideSummaries,
+        slideTexts,
+      });
+    }
+
+    if (!lectures.length) {
+      res.status(400).json({ error: 'لسه مفيش محاضرات جاهزة بتفريغ أو ملخصات في المادة دي.' });
+      return;
+    }
+
+    if (MOCK) {
+      const first = lectures[0];
+      const firstSeg = first.segments[0];
+      res.json({
+        answer: `بحسب محاضرات مادة «${courseName}» (${lectures.length} محاضرة): دي إجابة تجريبية لسؤالك «${question}».`,
+        foundInCourse: true,
+        searchedLectures: lectures.length,
+        citations: [
+          {
+            lectureId: first.id,
+            lectureTitle: first.title,
+            slide: firstSeg?.slide || 1,
+            startSec: Math.round(firstSeg?.start || 0),
+            label: firstSeg ? 'بداية النقطة في الشرح' : 'محتوى السلايد',
+            sectionMode: first.sectionMode,
+            hasAudio: first.hasAudio,
+          },
+        ],
+      });
+      return;
+    }
+
+    const qa = await answerCourseQuestion({
+      courseName,
+      question,
+      lectures,
+      history,
+    });
+    res.json(qa);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'تعذّر الإجابة عن السؤال حالياً.';
     res.status(500).json({ error: message });
   }
 });

@@ -7,6 +7,8 @@ interface SlideCanvasProps {
   totalSlides: number;
   eager?: boolean;
   pdfStatus?: 'loading' | 'ready' | 'error' | 'missing';
+  missingMessage?: string;
+  retryLabel?: string;
   onRetryPdf?: () => void;
 }
 
@@ -16,6 +18,8 @@ export function SlideCanvas({
   totalSlides,
   eager = false,
   pdfStatus,
+  missingMessage,
+  retryLabel,
   onRetryPdf,
 }: SlideCanvasProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -112,14 +116,14 @@ export function SlideCanvas({
         )}
         {effectiveMissing && !effectiveError && (
           <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-slate-50/95 p-4 text-center text-xs text-slate-600 dark:bg-slate-900/95 dark:text-slate-300">
-            <span>ملف السلايدات مش محمّل حالياً.</span>
+            <span>{missingMessage || 'ملف السلايدات مش محمّل حالياً.'}</span>
             {onRetryPdf && (
               <button
                 type="button"
                 onClick={onRetryPdf}
                 className="cursor-pointer rounded-lg bg-indigo-600 px-3 py-1.5 text-[11px] font-bold text-white hover:bg-indigo-700"
               >
-                تحميل من Drive
+                {retryLabel || 'تحميل من Drive'}
               </button>
             )}
           </div>

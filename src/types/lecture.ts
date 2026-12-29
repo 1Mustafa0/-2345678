@@ -86,6 +86,51 @@ export interface ExtractionQuality {
   notes: string[];
 }
 
+export interface StageTiming {
+  key: string;
+  label: string;
+  durationMs: number;
+  model?: string;
+  models?: string[];
+  retries?: number;
+  rateLimits429?: number;
+  timeouts?: number;
+  note?: string;
+}
+
+export interface ChunkTiming {
+  index: number;
+  startSec: number;
+  endSec: number;
+  durationMs: number;
+  model: string;
+  mode?: 'fast' | 'plain' | 'fast+fallback' | 'cached' | 'silence';
+  retries: number;
+  rateLimits429: number;
+  timeouts: number;
+  words?: number;
+  qualityRetried?: boolean;
+}
+
+export interface PipelineTimingMetrics {
+  driveUploadMs?: number;
+  totalMs: number;
+  transcriptReadyMs?: number;
+  stages: StageTiming[];
+  chunks: ChunkTiming[];
+  terminologyPass2Lines?: number;
+  terminologyTotalLines?: number;
+  terminologyPass1Ms?: number;
+  terminologyPass2Ms?: number;
+  totalRetries: number;
+  total429: number;
+  totalTimeouts: number;
+  modelsUsed: string[];
+  recordedAt: string;
+}
+
+export type SummariesStatus = 'pending' | 'generating' | 'done' | 'failed';
+
 export interface LectureResult {
   duration: number;
   slideCount: number;
@@ -103,6 +148,8 @@ export interface LectureResult {
   slideNotes?: Record<string, string>;
   studyKit?: StudyKit;
   quality?: ExtractionQuality;
+  summariesStatus?: SummariesStatus;
+  timing?: PipelineTimingMetrics;
 }
 
 export interface LectureMeta {
@@ -119,6 +166,10 @@ export interface LectureMeta {
   elapsedSec?: number;
   etaSec?: number | null;
   etaLabel?: string;
+  summariesStatus?: SummariesStatus;
+  summariesStartedAt?: string;
+  driveUploadMs?: number;
+  timing?: PipelineTimingMetrics;
   autoTitlePending?: boolean;
   shareId?: string;
   createdAt: string;
@@ -196,6 +247,40 @@ export interface SearchHit {
   start?: number;
   text: string;
   important?: boolean;
+}
+
+export interface LectureQaCitation {
+  slide: number;
+  startSec: number;
+  label: string;
+}
+
+export interface LectureQaResponse {
+  answer: string;
+  citations: LectureQaCitation[];
+  foundInLecture: boolean;
+}
+
+export interface LectureQaHistoryTurn {
+  role: 'user' | 'assistant';
+  text: string;
+}
+
+export interface CourseQaCitation {
+  lectureId: string;
+  lectureTitle: string;
+  slide: number;
+  startSec: number;
+  label: string;
+  sectionMode?: SectionMode;
+  hasAudio?: boolean;
+}
+
+export interface CourseQaResponse {
+  answer: string;
+  citations: CourseQaCitation[];
+  foundInCourse: boolean;
+  searchedLectures: number;
 }
 
 export interface CourseFolder {

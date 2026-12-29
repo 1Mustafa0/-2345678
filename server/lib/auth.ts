@@ -68,7 +68,14 @@ function loadOrCreateMediaSecret(): string {
   if (envSecret && envSecret.length >= 16) {
     return envSecret;
   }
-  const dataDir = path.resolve(process.env.DATA_DIR || path.resolve(__dirname, '..', '..', 'data'));
+  const rawDataDir = (process.env.DATA_DIR || '').trim();
+  const baseDataDir = rawDataDir ? path.basename(rawDataDir) : '';
+  const suspicious = /^(?:AQ\.|AIza|sk-|ghp_|gho_|ya29\.)/i;
+  const safeRawDir =
+    rawDataDir && !suspicious.test(rawDataDir) && !suspicious.test(baseDataDir)
+      ? rawDataDir
+      : '';
+  const dataDir = path.resolve(safeRawDir || path.resolve(__dirname, '..', '..', 'data'));
   const secretFile = path.join(dataDir, '.media_secret');
   try {
     const existing = fs.readFileSync(secretFile, 'utf8').trim();

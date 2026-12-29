@@ -14,7 +14,7 @@ export interface VideoSlideFrame {
 const THUMB_W = 64;
 const THUMB_H = 36;
 const FRAME_BYTES = THUMB_W * THUMB_H;
-const MAX_VIDEO_SLIDES = 180;
+const MAX_VIDEO_SLIDES = 120;
 
 function resolveBin(cmd: string): string {
   if (cmd === 'ffmpeg') return getFfmpegPath();
@@ -22,34 +22,72 @@ function resolveBin(cmd: string): string {
   return cmd;
 }
 
-function runCapture(cmd: string, args: string[]): Promise<string> {
+function runCapture(cmd: string, args: string[], timeoutMs = 45_000): Promise<string> {
   return new Promise((resolve, reject) => {
     const proc = spawn(resolveBin(cmd), args, { shell: false });
     let out = '';
     let err = '';
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      try {
+        proc.kill('SIGKILL');
+      } catch {
+        // ignore
+      }
+      reject(new Error(`${cmd} timed out after ${Math.round(timeoutMs / 1000)}s`));
+    }, timeoutMs);
     proc.stdout.on('data', (d: Buffer) => {
-      out += d.toString();
+      if (out.length < 1_000_000) out += d.toString();
     });
     proc.stderr.on('data', (d: Buffer) => {
-      err += d.toString();
+      if (err.length < 500_000) err += d.toString();
     });
-    proc.on('error', reject);
+    proc.on('error', (e) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(e);
+    });
     proc.on('close', (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
       if (code === 0) resolve(out);
       else reject(new Error(`${cmd} failed (${code}): ${err.slice(-300)}`));
     });
   });
 }
 
-function runOk(cmd: string, args: string[]): Promise<void> {
+function runOk(cmd: string, args: string[], timeoutMs = 35_000): Promise<void> {
   return new Promise((resolve, reject) => {
     const proc = spawn(resolveBin(cmd), args, { shell: false });
     let err = '';
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      try {
+        proc.kill('SIGKILL');
+      } catch {
+        // ignore
+      }
+      reject(new Error(`${cmd} timed out after ${Math.round(timeoutMs / 1000)}s`));
+    }, timeoutMs);
     proc.stderr.on('data', (d: Buffer) => {
-      err += d.toString();
+      if (err.length < 300_000) err += d.toString();
     });
-    proc.on('error', reject);
+    proc.on('error', (e) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(e);
+    });
     proc.on('close', (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
       if (code === 0) resolve();
       else reject(new Error(`${cmd} failed (${code}): ${err.slice(-300)}`));
     });
@@ -239,6 +277,22 @@ function sampleRawThumbnails(
     const frames: Buffer[] = [];
     let pending: Buffer = Buffer.alloc(0);
     let errText = '';
+    let settled = false;
+    const SCAN_TIMEOUT_MS = 240_000;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      try {
+        proc.kill('SIGKILL');
+      } catch {
+        // ignore
+      }
+      if (frames.length > 0) {
+        resolve(frames);
+      } else {
+        reject(new Error(`ffmpeg thumbnail scan timed out after ${Math.round(SCAN_TIMEOUT_MS / 1000)}s`));
+      }
+    }, SCAN_TIMEOUT_MS);
 
     proc.stdout.on('data', (chunk: Buffer) => {
       pending = pending.length ? Buffer.concat([pending, chunk]) : chunk;
@@ -248,12 +302,22 @@ function sampleRawThumbnails(
       }
     });
     proc.stderr.on('data', (d: Buffer) => {
-      errText += d.toString();
+      if (errText.length < 300_000) errText += d.toString();
     });
-    proc.on('error', reject);
+    proc.on('error', (e) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(e);
+    });
     proc.on('close', (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
       if (code === 0 || frames.length > 0) {
         resolve(frames);
+      } else if (/does not contain any stream|matches no streams/i.test(errText)) {
+        resolve([]);
       } else {
         reject(new Error(`ffmpeg thumbnail scan failed (${code}): ${errText.slice(-300)}`));
       }

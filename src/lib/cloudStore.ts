@@ -1101,8 +1101,8 @@ export async function listCloudLectures(uid: string): Promise<LectureMeta[]> {
           : {}),
         slideCount: Number(data.slideCount || 0),
         embeddedVideoCount: Number(data.embeddedVideoCount || 0),
-        hasAudio: Boolean(data.hasAudio),
-        hasSlides: Boolean(data.hasSlides),
+        hasAudio: Boolean(data.hasAudio || (typeof data.driveAudioFileId === 'string' && data.driveAudioFileId)),
+        hasSlides: Boolean(data.hasSlides || (typeof data.driveSlidesFileId === 'string' && data.driveSlidesFileId)),
         importantCount: Number(data.importantCount || 0),
         hasSummaries: Boolean(data.hasSummaries),
         hasStudyKit: Boolean(data.hasStudyKit),
@@ -1213,8 +1213,8 @@ export async function getCloudLectureDetail(
         : {}),
       slideCount: resolvedSlideCount,
       embeddedVideoCount: Number(data.embeddedVideoCount || 0),
-      hasAudio: Boolean(data.hasAudio),
-      hasSlides: Boolean(data.hasSlides),
+      hasAudio: Boolean(data.hasAudio || (typeof data.driveAudioFileId === 'string' && data.driveAudioFileId)),
+      hasSlides: Boolean(data.hasSlides || (typeof data.driveSlidesFileId === 'string' && data.driveSlidesFileId)),
       importantCount:
         segments.length > 0
           ? segments.filter((s) => s.important).length

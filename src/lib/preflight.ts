@@ -85,9 +85,11 @@ export function estimateProcessingRange(params: {
   let hiSec = 0;
 
   if (hasMedia && mediaFile) {
+    const mime = (mediaFile.type || '').trim().toLowerCase();
     const isVideo =
-      mediaFile.type.startsWith('video/') ||
-      /\.(mp4|m4v|mkv|mov|webm|avi|wmv|flv|ts|mpg|mpeg|ogv|3gp)$/i.test(mediaFile.name);
+      !mime.startsWith('audio/') &&
+      (mime.startsWith('video/') ||
+        /\.(mp4|m4v|mkv|mov|webm|avi|wmv|flv|ts|mpg|mpeg|ogv|3gp)$/i.test(mediaFile.name));
     const dur =
       typeof mediaDurationSec === 'number' && Number.isFinite(mediaDurationSec) && mediaDurationSec > 0
         ? mediaDurationSec

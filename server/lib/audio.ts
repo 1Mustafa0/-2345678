@@ -24,9 +24,9 @@ export interface AudioChunk {
 }
 
 export function chooseTargetChunkSeconds(totalSeconds: number): number {
-  if (totalSeconds > 4500) return 240; // > 75 min (1.25–3 hrs): 4 min chunks minimize drift & truncation
-  if (totalSeconds > 1500) return 270; // 25–75 min: 4.5 min chunks
-  return 300; // <= 25 min: 5 min chunks
+  if (totalSeconds > 4500) return 180; // > 75 min: 3 min chunks minimize timeouts & retry cost
+  if (totalSeconds > 1800) return 210; // 30–75 min: 3.5 min chunks
+  return 240; // <= 30 min: 4 min chunks for fast parallel transcription
 }
 
 function resolveBin(cmd: string): string {
@@ -35,19 +35,33 @@ function resolveBin(cmd: string): string {
   return cmd;
 }
 
-function run(cmd: string, args: string[], wantErr = false): Promise<string> {
+function run(cmd: string, args: string[], wantErr = false, timeoutMs = 240_000): Promise<string> {
   return new Promise((resolve, reject) => {
     const resolved = resolveBin(cmd);
     const proc = spawn(resolved, args, { shell: false });
     let out = '';
     let err = '';
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      try {
+        proc.kill('SIGKILL');
+      } catch {
+        // ignore kill error
+      }
+      reject(new Error(`${cmd} انتهت مهلة التنفيذ (${Math.round(timeoutMs / 1000)} ثانية)`));
+    }, timeoutMs);
     proc.stdout.on('data', (d: Buffer) => {
-      out += d.toString();
+      if (out.length < 2_000_000) out += d.toString();
     });
     proc.stderr.on('data', (d: Buffer) => {
-      err += d.toString();
+      if (err.length < 2_000_000) err += d.toString();
     });
     proc.on('error', (e: NodeJS.ErrnoException) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
       reject(
         new Error(
           e.code === 'ENOENT' ? `${cmd} مش متسطّب على السيرفر` : e.message
@@ -55,6 +69,9 @@ function run(cmd: string, args: string[], wantErr = false): Promise<string> {
       );
     });
     proc.on('close', (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
       if (code === 0) {
         resolve(wantErr ? err : out);
       } else {
@@ -66,47 +83,63 @@ function run(cmd: string, args: string[], wantErr = false): Promise<string> {
 
 // Playback copy: compact mono mp3, original sound preserved.
 export async function toSpeechMp3(input: string, output: string): Promise<void> {
-  await run('ffmpeg', [
-    '-y',
-    '-threads',
-    '0',
-    '-i',
-    input,
-    '-vn',
-    '-ac',
-    '1',
-    '-ar',
-    '22050',
-    '-b:a',
-    '48k',
-    output,
-  ]);
+  await run(
+    'ffmpeg',
+    [
+      '-nostdin',
+      '-loglevel',
+      'error',
+      '-y',
+      '-threads',
+      '0',
+      '-i',
+      input,
+      '-vn',
+      '-ac',
+      '1',
+      '-ar',
+      '22050',
+      '-b:a',
+      '48k',
+      output,
+    ],
+    false,
+    360_000
+  );
 }
 
-// Transcription copy: 16kHz mono 48k CBR mp3 (clearer English acronyms/consonants in long hall recordings).
+// Transcription copy: 16kHz mono 32k CBR mp3 (33% smaller payload with clear speech consonants & English acronyms).
 // Preserves sibilants critical for English technical terms while taming room rumble/hiss.
 export async function toCleanMp3(input: string, output: string): Promise<void> {
-  await run('ffmpeg', [
-    '-y',
-    '-threads',
-    '0',
-    '-i',
-    input,
-    '-vn',
-    '-ac',
-    '1',
-    '-ar',
-    '16000',
-    '-af',
-    'highpass=f=75,lowpass=f=7600,dynaudnorm=f=200:g=11:m=6',
-    '-c:a',
-    'libmp3lame',
-    '-b:a',
-    '48k',
-    '-compression_level',
-    '5',
-    output,
-  ]);
+  await run(
+    'ffmpeg',
+    [
+      '-nostdin',
+      '-loglevel',
+      'error',
+      '-y',
+      '-threads',
+      '0',
+      '-i',
+      input,
+      '-vn',
+      '-ac',
+      '1',
+      '-ar',
+      '16000',
+      '-af',
+      'highpass=f=75,lowpass=f=7600,dynaudnorm=f=200:g=11:m=6',
+      '-c:a',
+      'libmp3lame',
+      '-b:a',
+      '32k',
+      '-compression_level',
+      '5',
+      output,
+    ],
+    false,
+    360_000
+  );
 }
 
 export async function duration(file: string): Promise<number> {
@@ -149,8 +182,9 @@ export async function detectSilences(
 ): Promise<TimeSpan[]> {
   const log = await run(
     'ffmpeg',
-    ['-i', file, '-af', `silencedetect=noise=${noiseDb}:d=${minDur}`, '-f', 'null', '-'],
-    true
+    ['-nostdin', '-i', file, '-af', `silencedetect=noise=${noiseDb}:d=${minDur}`, '-f', 'null', '-'],
+    true,
+    180_000
   );
   const silences: TimeSpan[] = [];
   let start: number | null = null;
@@ -444,14 +478,15 @@ async function detectAdaptiveSilences(input: string, total: number): Promise<Tim
       ratio = gentlerRatio;
     }
   }
-  if (ratio > 0.55) {
+  // On very long files (> 45 min), cap at 2 full-file silence passes to avoid slow triple scans.
+  if (ratio > 0.55 && safeTotal <= 2700) {
     silences = await detectSilences(input, '-42dB', 0.55, safeTotal).catch(() => [] as TimeSpan[]);
     ratio = totalDurationOf(silences) / safeTotal;
   }
 
   // Noisy lecture halls with constant AC hum may yield almost zero silences at -32dB.
   // Gently relax to -26dB only when safe so smart cuts still land between phrases.
-  if (ratio < 0.03 && safeTotal >= 120) {
+  if (ratio < 0.03 && safeTotal >= 120 && safeTotal <= 2700) {
     const noisier = await detectSilences(input, '-26dB', 0.55, safeTotal).catch(() => [] as TimeSpan[]);
     const noisierRatio = totalDurationOf(noisier) / safeTotal;
     if (noisier.length > silences.length && noisierRatio <= 0.42) {

@@ -135,6 +135,7 @@ async function uploadFileInChunks(params: {
 }
 
 export async function uploadLectureChunked(params: {
+  lectureId?: string;
   title: string;
   course: string;
   language: LectureLanguage;
@@ -142,9 +143,11 @@ export async function uploadLectureChunked(params: {
   slidesFile: File | null;
   slideTexts?: string[];
   extractVideoSlides?: boolean;
+  driveUploadMs?: number;
   onProgress: (pct: number, label: string) => void;
 }): Promise<string> {
   const {
+    lectureId,
     title,
     course,
     language,
@@ -152,6 +155,7 @@ export async function uploadLectureChunked(params: {
     slidesFile,
     slideTexts,
     extractVideoSlides,
+    driveUploadMs,
     onProgress,
   } = params;
   const totalBytes = (mediaFile?.size || 0) + (slidesFile?.size || 0);
@@ -167,6 +171,10 @@ export async function uploadLectureChunked(params: {
       method: 'POST',
       headers: initHeaders,
       body: JSON.stringify({
+        ...(lectureId ? { lectureId } : {}),
+        ...(typeof driveUploadMs === 'number' && Number.isFinite(driveUploadMs) && driveUploadMs >= 0
+          ? { driveUploadMs: Math.round(driveUploadMs) }
+          : {}),
         title,
         course,
         language,
