@@ -166,6 +166,10 @@ export interface LectureMeta {
   elapsedSec?: number;
   etaSec?: number | null;
   etaLabel?: string;
+  rateLimitWaitUntil?: number | null;
+  rateLimitModel?: string;
+  chunksDone?: number;
+  chunksTotal?: number;
   summariesStatus?: SummariesStatus;
   summariesStartedAt?: string;
   driveUploadMs?: number;
@@ -227,8 +231,18 @@ export interface SharedLecturePayload {
   updatedAt?: string;
 }
 
+export interface PartialTranscriptChunk {
+  index: number;
+  startSec: number;
+  endSec: number;
+  text: string;
+  segmentCount: number;
+  wordCount: number;
+}
+
 export interface LectureDetail extends LectureMeta {
   result?: LectureResult;
+  partialChunks?: PartialTranscriptChunk[];
 }
 
 export interface AppConfig {

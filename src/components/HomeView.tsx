@@ -52,6 +52,7 @@ import {
 } from '../lib/driveSync';
 import {
   connectGoogleDrive,
+  formatDriveAuthError,
   getDriveAccessToken,
   getIdTokenHeader,
   hasDriveAccessToken,
@@ -253,6 +254,7 @@ export function HomeView({
   const [syncingAllCloud, setSyncingAllCloud] = useState(false);
   const [syncProgressText, setSyncProgressText] = useState('');
   const [driveSkipConfirmOpen, setDriveSkipConfirmOpen] = useState(false);
+  const [driveRetryBusy, setDriveRetryBusy] = useState(false);
   const [driveConnectWarnMsg, setDriveConnectWarnMsg] = useState('');
   const [reuploadingMap, setReuploadingMap] = useState<Record<string, boolean>>({});
   const [resumingMap, setResumingMap] = useState<Record<string, string>>({});
@@ -473,7 +475,7 @@ export function HomeView({
     try {
       let token = tokenOverride || getDriveAccessToken(user.uid);
       if (!token) {
-        token = await connectGoogleDrive(user.uid);
+        token = await connectGoogleDrive(user.email);
         setDriveConnected(true);
       }
 
@@ -548,7 +550,7 @@ export function HomeView({
     } catch (err) {
       if (err instanceof DriveAuthError && !tokenOverride) {
         try {
-          const fresh = await connectGoogleDrive(user.uid);
+          const fresh = await connectGoogleDrive(user.email);
           setDriveConnected(true);
           setResumingMap((prev) => {
             const next = { ...prev };
@@ -1562,16 +1564,7 @@ export function HomeView({
         setDriveConnected(hasDriveAccessToken(user.uid));
         await performLectureUpload({ tokenOverride: freshToken });
       } catch (err) {
-        const code = (err as { code?: string })?.code || '';
-        const warnText =
-          code === 'auth/popup-blocked'
-            ? 'المتصفح منع نافذة ربط Google Drive — اسمح بالنوافذ المنبثقة وجرب تاني.'
-            : code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request'
-            ? 'تم رفض أو إغلاق نافذة ربط Google Drive.'
-            : err instanceof Error && err.message
-            ? err.message
-            : 'تعذّر ربط Google Drive.';
-        setDriveConnectWarnMsg(warnText);
+        setDriveConnectWarnMsg(formatDriveAuthError(err));
         setDriveSkipConfirmOpen(true);
       }
       return;
@@ -4049,19 +4042,43 @@ export function HomeView({
                                 <Loader2 className="h-3.5 w-3.5 animate-spin" />
                               )}
                               {lec.status === 'processing' ? (
-                                <span className="inline-flex items-center gap-1.5">
-                                  <span className="font-num">{lec.progress || 0}%</span>
-                                  {typeof lec.elapsedSec === 'number' && lec.elapsedSec > 0 && (
-                                    <span dir="ltr" className="font-num text-[10px] font-medium text-indigo-700 dark:text-indigo-300">
-                                      · {Math.floor(lec.elapsedSec / 60)}:{String(lec.elapsedSec % 60).padStart(2, '0')}
+                                (() => {
+                                  const waitRem =
+                                    typeof lec.rateLimitWaitUntil === 'number' &&
+                                    lec.rateLimitWaitUntil > Date.now()
+                                      ? Math.ceil((lec.rateLimitWaitUntil - Date.now()) / 1000)
+                                      : 0;
+                                  const waitingQuota =
+                                    waitRem > 0 || (lec.stage || '').includes('مستني حد الاستخدام');
+                                  return (
+                                    <span
+                                      className={`inline-flex items-center gap-1.5 ${
+                                        waitingQuota ? 'text-amber-700 dark:text-amber-300' : ''
+                                      }`}
+                                    >
+                                      <span className="font-num">{lec.progress || 0}%</span>
+                                      {waitingQuota ? (
+                                        <span className="text-[10px] font-semibold">
+                                          · مستني حد الاستخدام
+                                          {waitRem > 0 ? ` (~${waitRem} ث)` : ''}
+                                        </span>
+                                      ) : (
+                                        <>
+                                          {typeof lec.elapsedSec === 'number' && lec.elapsedSec > 0 && (
+                                            <span dir="ltr" className="font-num text-[10px] font-medium text-indigo-700 dark:text-indigo-300">
+                                              · {Math.floor(lec.elapsedSec / 60)}:{String(lec.elapsedSec % 60).padStart(2, '0')}
+                                            </span>
+                                          )}
+                                          {lec.stage && (
+                                            <span className="hidden max-w-[140px] truncate text-[10px] font-medium text-indigo-600/85 sm:inline dark:text-indigo-300/85">
+                                              · {lec.stage}
+                                            </span>
+                                          )}
+                                        </>
+                                      )}
                                     </span>
-                                  )}
-                                  {lec.stage && (
-                                    <span className="hidden max-w-[140px] truncate text-[10px] font-medium text-indigo-600/85 sm:inline dark:text-indigo-300/85">
-                                      · {lec.stage}
-                                    </span>
-                                  )}
-                                </span>
+                                  );
+                                })()
                               ) : lec.status === 'done' && lec.summariesStatus === 'generating' ? (
                                 <span className="inline-flex items-center gap-1 text-indigo-700 dark:text-indigo-300">
                                   <Loader2 className="h-3 w-3 animate-spin" />
@@ -4280,28 +4297,29 @@ export function HomeView({
               </button>
               <button
                 type="button"
+                disabled={driveRetryBusy}
                 onClick={async () => {
-                  if (!user?.uid) return;
+                  if (!user?.uid || driveRetryBusy) return;
+                  setDriveRetryBusy(true);
                   try {
                     const freshToken = await connectGoogleDrive(user.email);
                     setDriveConnected(hasDriveAccessToken(user.uid));
                     setDriveSkipConfirmOpen(false);
                     await performLectureUpload({ tokenOverride: freshToken });
                   } catch (err) {
-                    const code = (err as { code?: string })?.code || '';
-                    setDriveConnectWarnMsg(
-                      code === 'auth/popup-blocked'
-                        ? 'المتصفح منع نافذة ربط Google Drive — اسمح بالنوافذ المنبثقة وجرب تاني.'
-                        : err instanceof Error && err.message
-                        ? err.message
-                        : 'لم يكتمل ربط Google Drive.'
-                    );
+                    setDriveConnectWarnMsg(formatDriveAuthError(err));
+                  } finally {
+                    setDriveRetryBusy(false);
                   }
                 }}
-                className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl bg-indigo-600 px-4 py-2 text-xs font-bold text-white hover:bg-indigo-700"
+                className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl bg-indigo-600 px-4 py-2 text-xs font-bold text-white hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-60"
               >
-                <Cloud className="h-3.5 w-3.5" />
-                ربط Drive والرفع
+                {driveRetryBusy ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Cloud className="h-3.5 w-3.5" />
+                )}
+                {driveRetryBusy ? 'جاري الربط…' : 'ربط Drive والرفع'}
               </button>
             </div>
           </div>

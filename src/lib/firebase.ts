@@ -98,28 +98,74 @@ export async function signInWithGoogle(): Promise<User> {
   return result.user;
 }
 
+export function formatDriveAuthError(err: unknown): string {
+  const code = (err as { code?: string })?.code || '';
+  if (code === 'auth/popup-blocked') {
+    return 'المتصفح منع نافذة ربط Google Drive — اسمح بالنوافذ المنبثقة (Pop-ups) للموقع ده وجرب تاني.';
+  }
+  if (code === 'auth/popup-closed-by-user') {
+    return 'نافذة ربط Google Drive اتقفلت قبل ما تكمل الموافقة — اضغط «ربط Drive والرفع» تاني وكمّل الخطوة من غير ما تقفل النافذة، ولو اتقفلت لوحدها فعّل Pop-ups في المتصفح.';
+  }
+  if (code === 'auth/cancelled-popup-request') {
+    return 'في نافذة ربط تانية اتفتحت بالفعل — استنى لحظة وجرب تاني.';
+  }
+  if (code === 'auth/unauthorized-domain') {
+    return 'رابط الموقع الحالي مش مضاف في قائمة Authorized domains في Firebase Authentication.';
+  }
+  if (code === 'auth/network-request-failed') {
+    return 'تعذّر الاتصال بخدمات Google — راجع الإنترنت وجرب تاني.';
+  }
+  if (code === 'auth/user-mismatch') {
+    return 'اختر نفس حساب Google اللي مسجّل بيه دخول في التطبيق.';
+  }
+  if (err instanceof Error && err.message && !/^Firebase:\s*Error\s*\(auth\//i.test(err.message)) {
+    return err.message;
+  }
+  return 'تعذّر ربط Google Drive حالياً — جرّب تاني.';
+}
+
+let activeDrivePopupPromise: Promise<string> | null = null;
+
 /**
  * Request/refresh the current user's Google Drive access token via popup
  * so audio is always saved strictly to that user's own Google Drive.
  */
 export async function connectGoogleDrive(emailHint?: string | null): Promise<string> {
+  if (activeDrivePopupPromise) {
+    return activeDrivePopupPromise;
+  }
   const driveProvider = new GoogleAuthProvider();
   for (const scope of GOOGLE_DRIVE_SCOPES) {
     driveProvider.addScope(scope);
   }
-  driveProvider.setCustomParameters({
-    prompt: 'consent',
-    ...(emailHint || auth.currentUser?.email
-      ? { login_hint: emailHint || auth.currentUser?.email || '' }
-      : {}),
-  });
-  const result = await signInWithPopup(auth, driveProvider);
-  const credential = GoogleAuthProvider.credentialFromResult(result);
-  if (!credential?.accessToken) {
-    throw new Error('لم نحصل على صلاحية الوصول إلى Google Drive.');
+  const candidateHint = String(emailHint || auth.currentUser?.email || '').trim();
+  const params: Record<string, string> = { prompt: 'consent' };
+  if (candidateHint && candidateHint.includes('@')) {
+    params.login_hint = candidateHint;
   }
-  setDriveAccessToken(credential.accessToken, result.user.uid);
-  return credential.accessToken;
+  driveProvider.setCustomParameters(params);
+
+  const run = (async () => {
+    try {
+      const result = await signInWithPopup(auth, driveProvider);
+      const credential = GoogleAuthProvider.credentialFromResult(result);
+      if (!credential?.accessToken) {
+        throw new Error('لم نحصل على صلاحية الوصول إلى Google Drive.');
+      }
+      setDriveAccessToken(credential.accessToken, result.user.uid);
+      return credential.accessToken;
+    } catch (err) {
+      const code = (err as { code?: string })?.code;
+      const friendly = new Error(formatDriveAuthError(err)) as Error & { code?: string };
+      if (code) friendly.code = code;
+      throw friendly;
+    } finally {
+      activeDrivePopupPromise = null;
+    }
+  })();
+
+  activeDrivePopupPromise = run;
+  return run;
 }
 
 export async function signOutAccount(): Promise<void> {

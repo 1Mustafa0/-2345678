@@ -30,6 +30,9 @@ export const TRANSCRIBE_MODEL = /^gemini-[a-z0-9.\-]{2,60}$/i.test(RAW_TRANSCRIB
   : GEMINI_MODEL;
 
 const MODEL_POOL = Array.from(new Set([GEMINI_MODEL, 'gemini-3.5-flash-lite', 'gemini-helium']));
+const QA_MODEL_POOL = Array.from(
+  new Set(['gemini-3.5-flash-lite', 'gemini-helium', GEMINI_MODEL])
+);
 const TRANSCRIBE_MODEL_POOL = Array.from(
   new Set([TRANSCRIBE_MODEL, GEMINI_MODEL, 'gemini-3.5-flash-lite', 'gemini-helium'])
 );
@@ -41,7 +44,8 @@ function computeTranscribeTimeoutMs(chunkDurationSec: number): number {
   if (!Number.isFinite(chunkDurationSec) || chunkDurationSec <= 0) return TRANSCRIBE_TIMEOUT_MS;
   if (chunkDurationSec <= 60) return 28000;
   if (chunkDurationSec <= 180) return 38000;
-  return 48000;
+  if (chunkDurationSec <= 300) return 52000;
+  return 65000;
 }
 
 const TRANSCRIBE_CONCURRENCY = 3;
@@ -180,20 +184,43 @@ function parseRetryDelayMs(err: unknown): number | null {
   return null;
 }
 
-async function waitForRateLimitGate(): Promise<void> {
+function createAbortError(): Error {
+  const err = new Error('__JOB_ABORTED__');
+  err.name = 'AbortError';
+  return err;
+}
+
+function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  if (signal?.aborted) return Promise.reject(createAbortError());
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(createAbortError());
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+async function waitForRateLimitGate(signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) throw createAbortError();
   const waitMs = rateLimitUntilMs - Date.now();
   if (waitMs > 0) {
-    await new Promise((r) => setTimeout(r, waitMs));
+    await sleepAbortable(waitMs, signal);
   }
 }
 
 function pushRateLimitCooldown(ms: number): void {
-  const target = Date.now() + Math.min(Math.max(ms, 1500), 65000);
+  const target = Date.now() + Math.min(Math.max(ms, 1500), 45000);
   if (target > rateLimitUntilMs) {
     rateLimitUntilMs = target;
   }
-  // Never run parallel requests during or shortly after a 429; pin concurrency to 1 for 90s.
-  triggerRateLimitBackoff(90_000);
+  // Drop concurrency to 1 briefly (30s instead of 90s) so long lectures recover quickly.
+  triggerRateLimitBackoff(30_000);
 }
 
 let cachedClient: GoogleGenAI | null = null;
@@ -252,24 +279,59 @@ export function explainGeminiError(err: unknown): string {
   return m;
 }
 
+export interface RateLimitWaitInfo {
+  waitSec: number;
+  untilMs: number;
+  model: string;
+}
+
 async function withRetry<T>(
   fn: (model: string) => Promise<T>,
   tries = 5,
   timeoutMs = ATTEMPT_TIMEOUT_MS,
-  pool: string[] = MODEL_POOL
+  pool: string[] = MODEL_POOL,
+  signal?: AbortSignal,
+  onRateLimitWait?: (info: RateLimitWaitInfo) => Promise<void> | void
 ): Promise<T> {
   const activePool = pool.length ? pool : MODEL_POOL;
   const collector = metricsStorage.getStore();
   let last: unknown;
   let modelIdx = 0;
 
+  const getEarliestCooldownUntil = () => {
+    let earliest = Infinity;
+    for (const m of activePool) {
+      const until = modelCooldownUntilMs.get(m) || 0;
+      if (until < earliest) earliest = until;
+    }
+    return Number.isFinite(earliest) ? earliest : 0;
+  };
+
   for (let i = 0; i < tries; i++) {
-    await waitForRateLimitGate();
+    if (signal?.aborted) throw createAbortError();
+    const now = Date.now();
+    const allModelsCooling = activePool.every((m) => (modelCooldownUntilMs.get(m) || 0) > now);
+    if (allModelsCooling) {
+      const earliestUntil = getEarliestCooldownUntil();
+      const waitMs = Math.max(0, Math.min(earliestUntil - now, 60_000));
+      if (waitMs >= 1500) {
+        const waitSec = Math.ceil(waitMs / 1000);
+        const targetUntil = now + waitMs;
+        await Promise.resolve(
+          onRateLimitWait?.({ waitSec, untilMs: targetUntil, model: activePool[0] || '' })
+        ).catch(() => {});
+        await sleepAbortable(waitMs, signal);
+        await Promise.resolve(
+          onRateLimitWait?.({ waitSec: 0, untilMs: 0, model: activePool[0] || '' })
+        ).catch(() => {});
+      }
+    }
     const picked = pickHealthyModel(activePool, modelIdx);
     const activeModel = picked.model;
     modelIdx = picked.idx;
     try {
       const value = await withAttemptTimeout(fn(activeModel), timeoutMs);
+      if (signal?.aborted) throw createAbortError();
       modelCooldownUntilMs.delete(activeModel);
       if (collector) {
         collector.models[activeModel] = (collector.models[activeModel] || 0) + 1;
@@ -277,14 +339,35 @@ async function withRetry<T>(
       }
       return value;
     } catch (err) {
+      if (signal?.aborted || (err instanceof Error && err.message === '__JOB_ABORTED__')) {
+        throw createAbortError();
+      }
       last = err;
       const e = err as { message?: string; status?: number };
       const msg = String(e?.message || err);
       const isTimeout = /REQUEST_TIMEOUT/i.test(msg);
       const isRateLimit = isRateLimitError(err);
+      const isDailyQuotaExhausted =
+        isRateLimit && /per day|daily|quota exceeded.*day|limit:\s*0\b/i.test(msg);
       if (collector) {
         if (isTimeout) collector.timeouts += 1;
         if (isRateLimit) collector.rateLimits429 += 1;
+      }
+      if (isDailyQuotaExhausted) {
+        // Put the exhausted model on a long cooldown so subsequent chunks skip it immediately.
+        markModelCooldown(activeModel, 30 * 60_000);
+        const hasFallbackHealthy = activePool.some(
+          (m) => m !== activeModel && (modelCooldownUntilMs.get(m) || 0) <= Date.now()
+        );
+        if (hasFallbackHealthy && i < tries - 1) {
+          if (collector) collector.retries += 1;
+          modelIdx = (modelIdx + 1) % activePool.length;
+          console.warn(
+            `[retry] daily quota exhausted on ${activeModel}; switching immediately to fallback model`
+          );
+          continue;
+        }
+        break;
       }
       const isNonRetryable =
         /API key|API_KEY_INVALID|PERMISSION_DENIED|UNAUTHENTICATED|INVALID_ARGUMENT/i.test(msg) ||
@@ -299,25 +382,48 @@ async function withRetry<T>(
       const isOverloaded = isOverloadedError(err);
       if (isTimeout) {
         markModelCooldown(activeModel, 35_000);
+        modelIdx = (modelIdx + 1) % activePool.length;
       }
       if (isRateLimit || isOverloaded) {
         modelIdx = (modelIdx + 1) % activePool.length;
         const suggested = isRateLimit ? parseRetryDelayMs(err) : null;
         const fallbackWait = isOverloaded
           ? Math.min(5000, Math.round(700 * Math.pow(1.5, i)))
-          : Math.min(25000, Math.round(2500 * Math.pow(1.6, i)));
+          : Math.min(20000, Math.round(2500 * Math.pow(1.5, i)));
         const delayMs = (suggested ?? fallbackWait) + Math.floor(Math.random() * 350);
         if (isRateLimit) {
-          markModelCooldown(activeModel, delayMs);
+          // Keep the rate-limited model cooled down long enough that the next chunk stays on the fallback.
+          markModelCooldown(activeModel, Math.max(delayMs, 30_000));
+          const nextHealthy = activePool.some(
+            (m) => m !== activeModel && (modelCooldownUntilMs.get(m) || 0) <= Date.now()
+          );
+          if (nextHealthy) {
+            // Switch immediately to the healthy fallback model with zero sleep.
+            triggerRateLimitBackoff(20_000);
+            console.warn(
+              `[retry] 429 on ${activeModel}; switching immediately to fallback model`
+            );
+            continue;
+          }
+          // Every model in the pool is cooling down: wait only until the earliest one recovers.
           pushRateLimitCooldown(delayMs);
-          await waitForRateLimitGate();
+          const earliestUntil = getEarliestCooldownUntil();
+          const waitMs = Math.max(1500, Math.min(earliestUntil - Date.now(), 45_000));
+          const waitSec = Math.ceil(waitMs / 1000);
+          await Promise.resolve(
+            onRateLimitWait?.({ waitSec, untilMs: Date.now() + waitMs, model: activeModel })
+          ).catch(() => {});
+          await sleepAbortable(waitMs, signal);
+          await Promise.resolve(
+            onRateLimitWait?.({ waitSec: 0, untilMs: 0, model: activeModel })
+          ).catch(() => {});
         } else {
           if (isOverloaded) markModelCooldown(activeModel, 20_000);
-          await new Promise((r) => setTimeout(r, delayMs));
+          await sleepAbortable(delayMs, signal);
         }
       } else {
-        const delayMs = Math.round(1000 * Math.pow(1.5, i)) + Math.floor(Math.random() * 350);
-        await new Promise((r) => setTimeout(r, delayMs));
+        const delayMs = Math.round(900 * Math.pow(1.4, i)) + Math.floor(Math.random() * 300);
+        await sleepAbortable(delayMs, signal);
       }
     }
   }
@@ -327,9 +433,11 @@ async function withRetry<T>(
 export async function mapWithConcurrency<T, R>(
   items: T[],
   limit: number,
-  worker: (item: T, index: number) => Promise<R>
+  worker: (item: T, index: number) => Promise<R>,
+  signal?: AbortSignal
 ): Promise<R[]> {
   if (!items.length) return [];
+  if (signal?.aborted) throw createAbortError();
   const results = new Array<R>(items.length);
   let nextIndex = 0;
   let activeCount = 0;
@@ -340,12 +448,29 @@ export async function mapWithConcurrency<T, R>(
   const getEffectiveLimit = () => (isGlobalRateLimited() ? 1 : Math.max(1, limit));
 
   return new Promise<R[]>((resolve, reject) => {
+    const onAbort = () => {
+      if (!hasError) {
+        hasError = true;
+        firstError = createAbortError();
+      }
+      if (activeCount === 0) reject(firstError);
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+
     const launchNext = () => {
-      if (hasError) {
-        if (activeCount === 0) reject(firstError);
+      if (hasError || signal?.aborted) {
+        if (!hasError && signal?.aborted) {
+          hasError = true;
+          firstError = createAbortError();
+        }
+        if (activeCount === 0) {
+          signal?.removeEventListener('abort', onAbort);
+          reject(firstError);
+        }
         return;
       }
       if (settledCount === items.length) {
+        signal?.removeEventListener('abort', onAbort);
         resolve(results);
         return;
       }
@@ -901,10 +1026,12 @@ export async function transcribeChunks(
     language: LectureLanguage;
     terms: string;
     contextHint?: string;
+    signal?: AbortSignal;
     cachedByIndex?: Record<number, TranscriptSegment[]>;
     onChunkComplete?: (index: number, segments: TranscriptSegment[]) => Promise<void> | void;
     onChunkMetrics?: (metrics: ChunkTiming) => void;
     onProgress?: (completed: number, total: number) => Promise<void> | void;
+    onRateLimitWait?: (info: RateLimitWaitInfo) => Promise<void> | void;
     onQualityEvent?: (evt: { retried?: boolean; healed?: boolean }) => void;
   }
 ): Promise<TranscriptSegment[]> {
@@ -912,6 +1039,10 @@ export async function transcribeChunks(
   const audioAi = getAudioClient();
   const parentMetrics = metricsStorage.getStore();
   let completed = 0;
+  let recoveryPass2Used = 0;
+  let recoveryPass3Used = 0;
+  const maxPass2Recoveries = chunks.length >= 16 ? 3 : chunks.length;
+  const maxPass3Recoveries = chunks.length >= 16 ? 2 : chunks.length;
 
   // Transcribe chunks with 429-aware dynamic concurrency (up to 4 for large lectures when healthy).
   const initialConcurrency =
@@ -937,6 +1068,7 @@ export async function transcribeChunks(
           words: cached.reduce((sum, s) => sum + countWords(s.text), 0),
         });
         completed += 1;
+        if (options.signal?.aborted) throw createAbortError();
         if (options.onProgress) {
           await options.onProgress(completed, chunks.length);
         }
@@ -963,6 +1095,7 @@ export async function transcribeChunks(
           await options.onChunkComplete(index, []);
         }
         completed += 1;
+        if (options.signal?.aborted) throw createAbortError();
         if (options.onProgress) {
           await options.onProgress(completed, chunks.length);
         }
@@ -997,6 +1130,7 @@ export async function transcribeChunks(
             chunkMode = 'fast+fallback';
           }
         } catch (fastErr) {
+          if (options.signal?.aborted) throw createAbortError();
           chunkMode = 'fast+fallback';
           console.warn(
             `[transcribe] chunk ${index + 1}/${chunks.length} fast model=gemini-3.5-transcribe failed, falling back:`,
@@ -1009,7 +1143,8 @@ export async function transcribeChunks(
       // Pause-aware verbatim transcription preserving both Egyptian Arabic and English technical terms.
       const runPlainTranscribe = async (
         strictRetry: boolean,
-        audioBase64 = data
+        audioBase64 = data,
+        tries = 3
       ): Promise<{ text: string; model: string }> => {
         const plainPrompt = buildPlainTranscriptionPrompt(
           options.language,
@@ -1025,14 +1160,16 @@ export async function transcribeChunks(
                 { type: 'text', text: plainPrompt },
                 { type: 'audio', mime_type: 'audio/mp3', data: audioBase64 },
               ],
-              generation_config: { thinking_level: 'low' },
+              generation_config: { thinking_level: fastThinkingLevel(model) },
               store: false,
             });
             return { text: String(interaction.output_text || '').trim(), model };
           },
-          4,
+          tries,
           computeTranscribeTimeoutMs(chunk.length),
-          TRANSCRIBE_MODEL_POOL
+          TRANSCRIBE_MODEL_POOL,
+          options.signal,
+          options.onRateLimitWait
         );
       };
 
@@ -1040,7 +1177,7 @@ export async function transcribeChunks(
         segs.reduce((sum, s) => sum + countWords(s.text), 0);
 
       if (!shaped.length) {
-        const res = await runPlainTranscribe(false);
+        const res = await runPlainTranscribe(false, data, 3);
         chunkModelUsed = res.model;
         shaped = splitPlainTextIntoSegments(
           res.text,
@@ -1050,17 +1187,23 @@ export async function transcribeChunks(
         );
       }
 
-      // Completeness guard (Pass 2): if an active chunk looks summarized, truncated, or repetitive, retry strictly once.
-      if (activeSec >= 45) {
+      // Completeness guard (Pass 2): skip during rate-limits or after cap on very long lectures to prevent quota storms.
+      if (
+        activeSec >= 45 &&
+        !options.signal?.aborted &&
+        !isGlobalRateLimited() &&
+        recoveryPass2Used < maxPass2Recoveries
+      ) {
         const curWords = countSegmentWords(shaped);
         const wpm = (curWords / activeSec) * 60;
         const curText = shaped.map((s) => s.text).join(' ');
         const tooSparseLongChunk = activeSec >= 120 && wpm < 65 && shaped.length < 10;
         if (wpm < 52 || tooSparseLongChunk || hasSevereRepetition(curText)) {
+          recoveryPass2Used += 1;
           chunkRetried = true;
           options.onQualityEvent?.({ retried: true });
           try {
-            const retryRes = await runPlainTranscribe(true);
+            const retryRes = await runPlainTranscribe(true, data, 1);
             const retryText = retryRes.text;
             const retrySegs = splitPlainTextIntoSegments(
               retryText,
@@ -1081,6 +1224,7 @@ export async function transcribeChunks(
               options.onQualityEvent?.({ healed: true });
             }
           } catch (retryErr) {
+            if (options.signal?.aborted) throw createAbortError();
             console.warn(
               `[transcribe] chunk ${index + 1}/${chunks.length} pass2 retry failed:`,
               retryErr instanceof Error ? retryErr.message : retryErr
@@ -1089,14 +1233,20 @@ export async function transcribeChunks(
         }
       }
 
-      // Auto-subdivide recovery (Pass 3): if a long chunk is STILL severely truncated or repetitive
-      // after strict retry, split ONLY this chunk into two smaller overlapping halves and stitch them.
-      if (activeSec >= 120 && chunk.length >= 160) {
+      // Auto-subdivide recovery (Pass 3): capped on very long lectures & skipped during rate-limits.
+      if (
+        activeSec >= 120 &&
+        chunk.length >= 160 &&
+        !options.signal?.aborted &&
+        !isGlobalRateLimited() &&
+        recoveryPass3Used < maxPass3Recoveries
+      ) {
         const afterWords = countSegmentWords(shaped);
         const afterWpm = (afterWords / activeSec) * 60;
         const afterText = shaped.map((s) => s.text).join(' ');
         const afterBad = hasSevereRepetition(afterText);
         if (afterWpm < 48 || (afterWords < 120 && activeSec >= 150) || afterBad) {
+          recoveryPass3Used += 1;
           chunkRetried = true;
           const subDir = path.join(path.dirname(chunk.file), `sub_${index}`);
           try {
@@ -1108,12 +1258,12 @@ export async function transcribeChunks(
             ]);
             const [resA, resB] = isGlobalRateLimited()
               ? [
-                  await runPlainTranscribe(true, bufA.toString('base64')),
-                  await runPlainTranscribe(true, bufB.toString('base64')),
+                  await runPlainTranscribe(true, bufA.toString('base64'), 2),
+                  await runPlainTranscribe(true, bufB.toString('base64'), 2),
                 ]
               : await Promise.all([
-                  runPlainTranscribe(true, bufA.toString('base64')),
-                  runPlainTranscribe(true, bufB.toString('base64')),
+                  runPlainTranscribe(true, bufA.toString('base64'), 2),
+                  runPlainTranscribe(true, bufB.toString('base64'), 2),
                 ]);
             const segsA = splitPlainTextIntoSegments(
               resA.text,
@@ -1143,6 +1293,7 @@ export async function transcribeChunks(
               options.onQualityEvent?.({ healed: true });
             }
           } catch (subErr) {
+            if (options.signal?.aborted) throw createAbortError();
             console.warn(
               `[transcribe] chunk ${index + 1}/${chunks.length} pass3 subdivide failed:`,
               subErr instanceof Error ? subErr.message : subErr
@@ -1179,13 +1330,15 @@ export async function transcribeChunks(
       }
 
       completed += 1;
+      if (options.signal?.aborted) throw createAbortError();
       if (options.onProgress) {
         await options.onProgress(completed, chunks.length);
       }
 
       return shaped;
       });
-    }
+    },
+    options.signal
   );
 
   // Merge strictly in chunk order using overlap-aware boundary deduplication.
@@ -4367,12 +4520,39 @@ function formatTimestampForPrompt(sec: number): string {
   return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
 }
 
-function scoreTextMatch(text: string, tokens: string[]): number {
-  if (!tokens.length || !text) return 0;
-  const hay = text.toLowerCase();
+function isBroadQaQuestion(question: string): boolean {
+  const norm = normalizeSearchText(question);
+  return /(ملخص|لخص|موجز|الامتحان|امتحان|مراجعه|كل المحاضرات|الماده كلها|مواضيع|محاور|ترتيب|متكرر|تعريفات|مصطلحات|اهم|overview|summary|summarize|exam|topics|definitions|recurring|all lectures)/i.test(
+    norm
+  );
+}
+
+function buildSlideSummaryMap(slideSummaries: SlideSummary[]): Map<number, SlideSummary> {
+  const map = new Map<number, SlideSummary>();
+  for (const s of slideSummaries) {
+    if (!s) continue;
+    const num = Number(s.slide);
+    if (Number.isFinite(num) && num >= 1 && !map.has(num)) {
+      map.set(num, s);
+    }
+  }
+  return map;
+}
+
+function scoreQueryMatch(
+  normalizedHay: string,
+  tokens: string[],
+  normalizedPhrase: string
+): number {
+  if (!normalizedHay) return 0;
   let score = 0;
+  if (normalizedPhrase.length >= 5 && normalizedHay.includes(normalizedPhrase)) {
+    score += 6;
+  }
   for (const t of tokens) {
-    if (hay.includes(t)) score += t.length >= 4 ? 2 : 1;
+    if (normalizedHay.includes(t)) {
+      score += t.length >= 4 ? 2.5 : 1.2;
+    }
   }
   return score;
 }
@@ -4395,12 +4575,14 @@ export async function answerLectureQuestion(params: {
   const unitLabel = params.sectionMode === 'topics' ? 'المحور' : 'السلايد';
   const maxSlide = Math.max(1, params.slideCount || params.slideTexts.length || 1);
 
-  const qTokens = params.question
-    .toLowerCase()
+  const broad = isBroadQaQuestion(params.question);
+  const qTokens = extractQueryTokens(params.question);
+  const normPhrase = normalizeSearchText(params.question)
     .replace(/[^\p{L}\p{N}\s]+/gu, ' ')
-    .split(/\s+/)
-    .filter((w) => w.length >= 2)
-    .slice(0, 12);
+    .replace(/\s+/g, ' ')
+    .trim();
+  const shortPhrase = normPhrase.length <= 40 ? normPhrase : '';
+  const summaryMap = buildSlideSummaryMap(params.slideSummaries);
 
   const slideEntries: { slide: number; score: number; block: string }[] = [];
   const totalSlides = Math.max(
@@ -4409,20 +4591,27 @@ export async function answerLectureQuestion(params: {
     params.slideCount || 0
   );
   for (let s = 1; s <= totalSlides; s++) {
-    const sum = params.slideSummaries.find((x) => x.slide === s);
+    const sum = summaryMap.get(s);
     const rawTxt = String(params.slideTexts[s - 1] || '').replace(/\s+/g, ' ').trim();
     const parts: string[] = [];
     if (sum?.title) parts.push(`Title: ${sum.title}`);
     if (sum?.takeaway) parts.push(`Summary: ${sum.takeaway}`);
-    if (sum?.bullets?.length) parts.push(`Points: ${sum.bullets.slice(0, 4).join(' | ')}`);
-    if (rawTxt) parts.push(`Text: ${rawTxt.slice(0, 260)}`);
+    if (sum?.bullets?.length) parts.push(`Points: ${sum.bullets.slice(0, 3).join(' | ')}`);
+    if (sum?.examTip) parts.push(`ExamTip: ${sum.examTip}`);
+    if (rawTxt && !sum?.bullets?.length) parts.push(`Text: ${rawTxt.slice(0, 220)}`);
+    else if (rawTxt) parts.push(`Text: ${rawTxt.slice(0, 120)}`);
     if (!parts.length) continue;
-    const block = `[${unitLabel} ${s}] ${parts.join(' — ')}`;
-    slideEntries.push({ slide: s, score: scoreTextMatch(block, qTokens), block });
+    const block = `[${unitLabel} ${s}] ${parts.join(' — ').slice(0, 420)}`;
+    const normBlock = normalizeSearchText(block);
+    const score =
+      scoreQueryMatch(normBlock, qTokens, shortPhrase) +
+      (broad && sum?.examTip ? 1.5 : sum?.examTip ? 0.4 : 0);
+    slideEntries.push({ slide: s, score, block });
   }
 
+  const hasStrongSlideHits = slideEntries.some((e) => e.score >= 2.5);
+  let slideBudget = !broad && hasStrongSlideHits ? 4800 : 6800;
   const selectedSlides = new Set<number>();
-  let slideBudget = 11000;
   const sortedSlides = [...slideEntries].sort((a, b) => b.score - a.score || a.slide - b.slide);
   for (const e of sortedSlides) {
     if (e.score <= 0) break;
@@ -4430,11 +4619,13 @@ export async function answerLectureQuestion(params: {
     selectedSlides.add(e.slide);
     slideBudget -= e.block.length;
   }
-  for (const e of slideEntries) {
-    if (selectedSlides.has(e.slide)) continue;
-    if (slideBudget - e.block.length < 0) break;
-    selectedSlides.add(e.slide);
-    slideBudget -= e.block.length;
+  if (broad || !hasStrongSlideHits || selectedSlides.size < 4) {
+    for (const e of slideEntries) {
+      if (selectedSlides.has(e.slide)) continue;
+      if (slideBudget - e.block.length < 0) break;
+      selectedSlides.add(e.slide);
+      slideBudget -= e.block.length;
+    }
   }
   const slidesBlock = slideEntries
     .filter((e) => selectedSlides.has(e.slide))
@@ -4446,25 +4637,33 @@ export async function answerLectureQuestion(params: {
     .map((seg, idx) => {
       const s = Math.min(maxSlide, Math.max(1, Number(seg.slide || 1)));
       const t = Math.max(0, Number(seg.start || 0));
-      const line = `[${unitLabel} ${s} @ ${formatTimestampForPrompt(t)} | ${Math.round(t)}s${seg.important ? ' | IMPORTANT' : ''}] ${seg.text.trim().slice(0, 300)}`;
-      const score = scoreTextMatch(seg.text, qTokens) + (seg.important ? 0.5 : 0);
+      const trimmed = seg.text.trim().slice(0, 240);
+      const line = `[${unitLabel} ${s} @ ${formatTimestampForPrompt(t)} | ${Math.round(t)}s${seg.important ? ' | IMPORTANT' : ''}] ${trimmed}`;
+      const normSeg = normalizeSearchText(trimmed);
+      const score =
+        scoreQueryMatch(normSeg, qTokens, shortPhrase) +
+        (selectedSlides.has(s) && !broad && hasStrongSlideHits ? 0.8 : 0) +
+        (seg.important ? 0.5 : 0);
       return { idx, slide: s, startSec: t, score, line };
     });
 
-  let segBudget = 16000;
+  const hasStrongSegHits = segEntries.some((e) => e.score >= 2.5);
+  let segBudget = !broad && hasStrongSegHits ? 7800 : 8200;
   const pickedSegIdxs = new Set<number>();
   const topSegs = [...segEntries].sort((a, b) => b.score - a.score || a.idx - b.idx);
   for (const e of topSegs) {
-    if (e.score <= 0.5 && pickedSegIdxs.size >= 40) break;
+    if (e.score <= 0.5 && pickedSegIdxs.size >= 16) break;
     if (segBudget - e.line.length < 0 && pickedSegIdxs.size > 0) break;
     pickedSegIdxs.add(e.idx);
     segBudget -= e.line.length;
   }
-  for (const e of segEntries) {
-    if (pickedSegIdxs.has(e.idx)) continue;
-    if (segBudget - e.line.length < 0) break;
-    pickedSegIdxs.add(e.idx);
-    segBudget -= e.line.length;
+  if (broad || !hasStrongSegHits) {
+    for (const e of segEntries) {
+      if (pickedSegIdxs.has(e.idx)) continue;
+      if (segBudget - e.line.length < 0) break;
+      pickedSegIdxs.add(e.idx);
+      segBudget -= e.line.length;
+    }
   }
   const transcriptBlock = segEntries
     .filter((e) => pickedSegIdxs.has(e.idx))
@@ -4473,15 +4672,15 @@ export async function answerLectureQuestion(params: {
 
   const historyBlock = (params.history || [])
     .slice(-4)
-    .map((h) => `${h.role === 'user' ? 'Student' : 'Tutor'}: ${String(h.text || '').slice(0, 360)}`)
+    .map((h) => `${h.role === 'user' ? 'Student' : 'Tutor'}: ${String(h.text || '').slice(0, 260)}`)
     .join('\n');
 
   const systemInstruction = `You are a helpful Egyptian Arabic university tutor answering a student's question STRICTLY from the provided lecture slides and transcript.
 Rules:
-1. Answer clearly in Egyptian/simple Arabic while keeping English technical terms, acronyms, and formulas in Latin letters.
+1. Answer clearly and concisely (typically 2-6 sentences or short bullet points unless asked for more) in Egyptian/simple Arabic while keeping English technical terms, acronyms, and formulas in Latin letters.
 2. NEVER invent information that is not in the lecture. If the lecture does not cover the question, set "foundInLecture": false, explain politely in Arabic that this point was not covered in the lecture, and return an empty "citations" array.
-3. Return up to 4 exact "citations" pointing to the supporting ${unitLabel} number (1..${maxSlide}) and startSec (integer seconds from the transcript markers like "@ mm:ss | Xs", or 0 if only in slide text).
-4. Keep each citation "label" very short in Arabic (3 to 8 words describing what is explained there).
+3. Return up to 4 exact "citations" pointing to the supporting ${unitLabel} number (1..${maxSlide}) and startSec (integer seconds from "@ mm:ss | Xs", or 0 if only in slide text).
+4. Keep each citation "label" very short in Arabic (3 to 7 words).
 5. Return valid JSON matching the schema.`;
 
   const prompt = [
@@ -4500,7 +4699,7 @@ Rules:
         model,
         system_instruction: systemInstruction,
         input: prompt,
-        generation_config: { thinking_level: 'low' },
+        generation_config: { thinking_level: fastThinkingLevel(model) },
         response_format: {
           type: 'text',
           mime_type: 'application/json',
@@ -4510,9 +4709,9 @@ Rules:
       });
       return String(interaction.output_text || '').trim();
     },
-    3,
-    40000,
-    MODEL_POOL
+    2,
+    18000,
+    QA_MODEL_POOL
   );
 
   let parsed: {
@@ -4664,8 +4863,14 @@ function extractQueryTokens(question: string): string[] {
     if (w.startsWith('ال') && w.length >= 5) {
       const stripped = w.slice(2);
       if (!stopWords.has(stripped)) tokens.add(stripped);
+    } else if (/^[وفبكل]ال/.test(w) && w.length >= 6) {
+      const stripped = w.slice(3);
+      if (!stopWords.has(stripped)) tokens.add(stripped);
+    } else if (/^[وفبل]/.test(w) && w.length >= 5 && /[\u0600-\u06FF]/.test(w)) {
+      const stripped = w.slice(1);
+      if (!stopWords.has(stripped)) tokens.add(stripped);
     }
-    if (tokens.size >= 16) break;
+    if (tokens.size >= 18) break;
   }
   return [...tokens];
 }
@@ -4710,7 +4915,13 @@ export async function answerCourseQuestion(params: {
     };
   }
 
+  const broad = isBroadQaQuestion(params.question);
   const qTokens = extractQueryTokens(params.question);
+  const normPhrase = normalizeSearchText(params.question)
+    .replace(/[^\p{L}\p{N}\s]+/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const shortPhrase = normPhrase.length <= 40 ? normPhrase : '';
   const courseMapLines: string[] = [];
   const slideEntries: {
     lecIdx: number;
@@ -4734,10 +4945,11 @@ export async function answerCourseQuestion(params: {
     const maxSlide = Math.max(1, lec.slideCount || lec.slideTexts.length || 1);
     const cleanOverview = String(lec.overview || '').replace(/\s+/g, ' ').trim();
     const titleScoreBoost = scoreNormalizedMatch(lec.title, qTokens) > 0 ? 1.5 : 0;
+    const summaryMap = buildSlideSummaryMap(lec.slideSummaries);
 
     courseMapLines.push(
       `[L${ref}] ${lec.title} (${maxSlide} ${unitLabel})${
-        cleanOverview ? ` — ${cleanOverview.slice(0, 200)}` : ''
+        cleanOverview ? ` — ${cleanOverview.slice(0, broad ? 110 : 75)}` : ''
       }`
     );
 
@@ -4746,21 +4958,22 @@ export async function answerCourseQuestion(params: {
       Math.max(lec.slideSummaries.length, lec.slideTexts.length, maxSlide)
     );
     for (let s = 1; s <= totalSlides; s++) {
-      const sum = lec.slideSummaries.find((x) => Number(x.slide) === s);
+      const sum = summaryMap.get(s);
       const rawTxt = String(lec.slideTexts[s - 1] || '').replace(/\s+/g, ' ').trim();
       const parts: string[] = [];
       if (sum?.title) parts.push(`Title: ${sum.title}`);
       if (sum?.takeaway) parts.push(`Summary: ${sum.takeaway}`);
       if (sum?.bullets?.length) parts.push(`Points: ${sum.bullets.slice(0, 3).join(' | ')}`);
       if (sum?.examTip) parts.push(`ExamTip: ${sum.examTip}`);
-      if (rawTxt && !sum?.bullets?.length) parts.push(`Text: ${rawTxt.slice(0, 220)}`);
-      else if (rawTxt) parts.push(`Text: ${rawTxt.slice(0, 120)}`);
+      if (rawTxt && !sum?.bullets?.length) parts.push(`Text: ${rawTxt.slice(0, 200)}`);
+      else if (rawTxt) parts.push(`Text: ${rawTxt.slice(0, 100)}`);
       if (!parts.length) continue;
-      const block = `[L${ref} | ${unitLabel} ${s}] ${parts.join(' — ').slice(0, 420)}`;
+      const block = `[L${ref} | ${unitLabel} ${s}] ${parts.join(' — ').slice(0, 360)}`;
+      const normBlock = normalizeSearchText(block);
       const score =
-        scoreNormalizedMatch(block, qTokens) +
+        scoreQueryMatch(normBlock, qTokens, shortPhrase) +
         titleScoreBoost +
-        (sum?.examTip ? 0.6 : 0);
+        (sum?.examTip ? (broad ? 1.2 : 0.5) : 0);
       slideEntries.push({ lecIdx: i, slide: s, score, block });
     }
 
@@ -4771,36 +4984,43 @@ export async function answerCourseQuestion(params: {
       const seg = validSegs[j];
       const s = Math.min(maxSlide, Math.max(1, Number(seg.slide || 1)));
       const t = Math.max(0, Number(seg.start || 0));
+      const trimmed = seg.text.trim().slice(0, 200);
       const line = `[L${ref} | ${unitLabel} ${s} @ ${formatTimestampForPrompt(t)} | ${Math.round(t)}s${
         seg.important ? ' | IMPORTANT' : ''
-      }] ${seg.text.trim().slice(0, 240)}`;
+      }] ${trimmed}`;
+      const normSeg = normalizeSearchText(trimmed);
       const score =
-        scoreNormalizedMatch(seg.text, qTokens) +
+        scoreQueryMatch(normSeg, qTokens, shortPhrase) +
         titleScoreBoost +
         (seg.important ? 0.8 : 0);
       segEntries.push({ lecIdx: i, idx: j, slide: s, startSec: t, score, line });
     }
   }
 
-  // Pick slides with both relevance AND cross-lecture coverage.
-  let slideBudget = 14000;
+  const hasStrongHits =
+    slideEntries.some((e) => e.score >= 2.5) || segEntries.some((e) => e.score >= 2.5);
+
+  // Pick slides with both relevance and compact adaptive budget.
+  let slideBudget = !broad && hasStrongHits ? 6000 : 8500;
   const pickedSlideKeys = new Set<string>();
   const pickedSlides: typeof slideEntries = [];
   const slideKey = (e: (typeof slideEntries)[number]) => `${e.lecIdx}:${e.slide}`;
 
-  // Pass 1: top 2 slides per lecture so broad questions see every lecture.
-  for (let i = 0; i < lectures.length; i++) {
-    const lecSlides = slideEntries
-      .filter((e) => e.lecIdx === i)
-      .sort((a, b) => b.score - a.score || a.slide - b.slide)
-      .slice(0, 2);
-    for (const e of lecSlides) {
-      if (slideBudget - e.block.length < 0 && pickedSlides.length > 0) continue;
-      const k = slideKey(e);
-      if (pickedSlideKeys.has(k)) continue;
-      pickedSlideKeys.add(k);
-      pickedSlides.push(e);
-      slideBudget -= e.block.length;
+  // Pass 1: top slide per lecture when broad or when there aren't strong specific hits.
+  if (broad || !hasStrongHits) {
+    for (let i = 0; i < lectures.length; i++) {
+      const lecSlides = slideEntries
+        .filter((e) => e.lecIdx === i)
+        .sort((a, b) => b.score - a.score || a.slide - b.slide)
+        .slice(0, lectures.length > 8 ? 1 : 2);
+      for (const e of lecSlides) {
+        if (slideBudget - e.block.length < 0 && pickedSlides.length > 0) continue;
+        const k = slideKey(e);
+        if (pickedSlideKeys.has(k)) continue;
+        pickedSlideKeys.add(k);
+        pickedSlides.push(e);
+        slideBudget -= e.block.length;
+      }
     }
   }
 
@@ -4809,7 +5029,7 @@ export async function answerCourseQuestion(params: {
     (a, b) => b.score - a.score || a.lecIdx - b.lecIdx || a.slide - b.slide
   );
   for (const e of sortedSlides) {
-    if (e.score <= 0 && pickedSlides.length >= Math.min(20, slideEntries.length)) break;
+    if (e.score <= 0 && pickedSlides.length >= Math.min(12, slideEntries.length)) break;
     const k = slideKey(e);
     if (pickedSlideKeys.has(k)) continue;
     if (slideBudget - e.block.length < 0) break;
@@ -4820,34 +5040,34 @@ export async function answerCourseQuestion(params: {
   pickedSlides.sort((a, b) => a.lecIdx - b.lecIdx || a.slide - b.slide);
   const slidesBlock = pickedSlides.map((e) => e.block).join('\n');
 
-  // Pick transcript segments with both relevance AND cross-lecture coverage.
-  let segBudget = 20000;
+  // Pick transcript segments with compact adaptive budget.
+  let segBudget = !broad && hasStrongHits ? 8500 : 8000;
   const pickedSegKeys = new Set<string>();
   const pickedSegs: typeof segEntries = [];
   const segKey = (e: (typeof segEntries)[number]) => `${e.lecIdx}:${e.idx}`;
 
-  // Pass 1: up to 3 top/important segments per lecture.
-  for (let i = 0; i < lectures.length; i++) {
-    const lecSegs = segEntries
-      .filter((e) => e.lecIdx === i)
-      .sort((a, b) => b.score - a.score || a.idx - b.idx)
-      .slice(0, 3);
-    for (const e of lecSegs) {
-      if (segBudget - e.line.length < 0 && pickedSegs.length > 0) continue;
-      const k = segKey(e);
-      if (pickedSegKeys.has(k)) continue;
-      pickedSegKeys.add(k);
-      pickedSegs.push(e);
-      segBudget -= e.line.length;
+  if (broad || !hasStrongHits) {
+    for (let i = 0; i < lectures.length; i++) {
+      const lecSegs = segEntries
+        .filter((e) => e.lecIdx === i)
+        .sort((a, b) => b.score - a.score || a.idx - b.idx)
+        .slice(0, lectures.length > 8 ? 1 : 2);
+      for (const e of lecSegs) {
+        if (segBudget - e.line.length < 0 && pickedSegs.length > 0) continue;
+        const k = segKey(e);
+        if (pickedSegKeys.has(k)) continue;
+        pickedSegKeys.add(k);
+        pickedSegs.push(e);
+        segBudget -= e.line.length;
+      }
     }
   }
 
-  // Pass 2: globally highest scoring transcript segments across all lectures.
   const sortedSegs = [...segEntries].sort(
     (a, b) => b.score - a.score || a.lecIdx - b.lecIdx || a.idx - b.idx
   );
   for (const e of sortedSegs) {
-    if (e.score <= 0.8 && pickedSegs.length >= Math.min(45, segEntries.length)) break;
+    if (e.score <= 0.8 && pickedSegs.length >= Math.min(20, segEntries.length)) break;
     const k = segKey(e);
     if (pickedSegKeys.has(k)) continue;
     if (segBudget - e.line.length < 0) break;
@@ -4860,19 +5080,19 @@ export async function answerCourseQuestion(params: {
 
   const historyBlock = (params.history || [])
     .slice(-4)
-    .map((h) => `${h.role === 'user' ? 'Student' : 'Tutor'}: ${String(h.text || '').slice(0, 360)}`)
+    .map((h) => `${h.role === 'user' ? 'Student' : 'Tutor'}: ${String(h.text || '').slice(0, 260)}`)
     .join('\n');
 
   const systemInstruction = `You are a helpful Egyptian Arabic university tutor answering a student's question across an ENTIRE course using STRICTLY the provided lectures (overviews, slide summaries, slide text, and transcripts).
 Rules:
-1. Answer clearly and concisely in Egyptian/simple Arabic while keeping English technical terms, acronyms, and formulas in Latin letters.
-2. Combine evidence from ALL relevant lectures in the course when the question spans multiple lectures (comparisons, exam prep, recurring definitions, course overview). Mention the lecture title or [L#] naturally when useful.
+1. Answer clearly and concisely (typically 3-6 sentences or short bullet points unless asked for more) in Egyptian/simple Arabic while keeping English technical terms, acronyms, and formulas in Latin letters.
+2. Combine evidence from ALL relevant lectures when the question spans multiple lectures. Mention the lecture title or [L#] naturally when useful.
 3. NEVER invent information that is not in the provided lectures. If none of the lectures cover the question, set "foundInCourse": false, explain politely in Arabic that this point was not covered in the course lectures, and return an empty "citations" array.
 4. Return up to 6 exact "citations" with:
    - "lectureRef": integer lecture number from [L1]..[L${lectures.length}]
    - "slide": integer slide/topic number inside that lecture
-   - "startSec": integer seconds from the transcript markers like "@ mm:ss | Xs" (or 0 if only from slide text/summary)
-   - "label": short Arabic label (3 to 8 words describing what is explained there).
+   - "startSec": integer seconds from "@ mm:ss | Xs" (or 0 if only from slide text/summary)
+   - "label": short Arabic label (3 to 7 words).
 5. Return valid JSON matching the schema.`;
 
   const prompt = [
@@ -4892,7 +5112,7 @@ Rules:
         model,
         system_instruction: systemInstruction,
         input: prompt,
-        generation_config: { thinking_level: 'low' },
+        generation_config: { thinking_level: fastThinkingLevel(model) },
         response_format: {
           type: 'text',
           mime_type: 'application/json',
@@ -4902,9 +5122,9 @@ Rules:
       });
       return String(interaction.output_text || '').trim();
     },
-    3,
-    45000,
-    MODEL_POOL
+    2,
+    22000,
+    QA_MODEL_POOL
   );
 
   let parsed: {

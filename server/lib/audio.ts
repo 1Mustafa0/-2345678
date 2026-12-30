@@ -24,9 +24,9 @@ export interface AudioChunk {
 }
 
 export function chooseTargetChunkSeconds(totalSeconds: number): number {
-  if (totalSeconds > 4500) return 180; // > 75 min: 3 min chunks minimize timeouts & retry cost
-  if (totalSeconds > 1800) return 210; // 30–75 min: 3.5 min chunks
-  return 240; // <= 30 min: 4 min chunks for fast parallel transcription
+  if (totalSeconds > 4500) return 360; // > 75 min: 6 min chunks (~1.4 MB @ 32kbps) cut API calls & quota burn in half
+  if (totalSeconds > 2400) return 300; // 40–75 min: 5 min chunks
+  return 240; // <= 40 min: 4 min chunks for fast parallel transcription
 }
 
 function resolveBin(cmd: string): string {

@@ -740,8 +740,8 @@ for (const entry of fs.readdirSync(LECTURES_DIR)) {
 }
 
 const MAX_CONCURRENT_JOBS = 2;
-const JOB_WATCHDOG_MS = 25 * 60 * 1000;
-const pendingJobs: Array<{ id: string; task: () => Promise<void> }> = [];
+const JOB_WATCHDOG_MS = 30 * 60 * 1000;
+const pendingJobs: Array<{ id: string; task: (signal: AbortSignal) => Promise<void> }> = [];
 const runningJobIds = new Set<string>();
 let activeJobCount = 0;
 
@@ -753,15 +753,17 @@ function runNextJobs(): void {
     activeJobCount++;
     runningJobIds.add(job.id);
 
+    const controller = new AbortController();
     let watchdogTimer: ReturnType<typeof setTimeout> | null = null;
     const watchdogPromise = new Promise<void>((_, reject) => {
       watchdogTimer = setTimeout(() => {
+        controller.abort();
         reject(new Error('__WATCHDOG_TIMEOUT__'));
       }, JOB_WATCHDOG_MS);
     });
 
     Promise.race([
-      Promise.resolve().then(() => job.task()),
+      Promise.resolve().then(() => job.task(controller.signal)),
       watchdogPromise,
     ])
       .catch(async (err) => {
@@ -773,7 +775,7 @@ function runNextJobs(): void {
               await setStatus(job.id, {
                 status: 'failed',
                 error:
-                  'المعالجة طوّلت أكتر من 25 دقيقة واتوقفت تلقائياً لمنع التعليق — الأجزاء اللي خلصت محفوظة، اضغط «إعادة المحاولة بدون رفع تاني» أو استكمل من Drive.',
+                  'المعالجة طوّلت أكتر من 30 دقيقة واتوقفت تلقائياً لمنع التعليق — الأجزاء اللي خلصت محفوظة، اضغط «إعادة المحاولة بدون رفع تاني» أو استكمل من Drive.',
               });
             }
           } catch (statusErr) {
@@ -785,6 +787,7 @@ function runNextJobs(): void {
       })
       .finally(() => {
         if (watchdogTimer) clearTimeout(watchdogTimer);
+        controller.abort();
         runningJobIds.delete(job.id);
         activeJobCount--;
         runNextJobs();
@@ -792,7 +795,7 @@ function runNextJobs(): void {
   }
 }
 
-function enqueueLecture(id: string, task: () => Promise<void>): void {
+function enqueueLecture(id: string, task: (signal: AbortSignal) => Promise<void>): void {
   pendingJobs.push({ id, task });
   runNextJobs();
 }
@@ -907,6 +910,7 @@ async function processLecture(
     extractVideoSlides?: boolean;
     autoTitlePending?: boolean;
     driveUploadMs?: number;
+    signal?: AbortSignal;
   }
 ): Promise<void> {
   const dir = path.join(LECTURES_DIR, id);
@@ -1079,6 +1083,8 @@ async function processLecture(
         warnings.push(...ppt.warnings);
         await writeJsonAtomic(textsFile, workingTexts);
         await writeJsonAtomic(assetsFile, slideAssets);
+        // Remove the raw presentation file now that text, assets, and media are extracted.
+        await fsp.rm(params.slidesFilePath, { force: true }).catch(() => {});
       }
     }
 
@@ -1362,12 +1368,17 @@ async function processLecture(
             }
 
             const alreadyDone = Object.keys(cachedByIndex).length;
+            let lastChunksDone = alreadyDone;
             await setStatus(id, {
               stage:
                 alreadyDone > 0
                   ? `بكمل التفريغ (${alreadyDone}/${chunks.length})`
                   : `بفرّغ الكلام (${chunks.length} أجزاء)`,
               progress: 16 + Math.round((alreadyDone / Math.max(1, chunks.length)) * 44),
+              chunksDone: alreadyDone,
+              chunksTotal: chunks.length,
+              rateLimitWaitUntil: null,
+              rateLimitModel: undefined,
             });
 
             let retriedChunks = 0;
@@ -1381,6 +1392,7 @@ async function processLecture(
                   terms: hasSlides ? extractTerms(workingTexts) : '',
                   contextHint: params.title,
                   cachedByIndex,
+                  signal: params.signal,
                   onQualityEvent: (evt) => {
                     if (evt.retried) retriedChunks += 1;
                   },
@@ -1401,11 +1413,36 @@ async function processLecture(
                       .catch(() => {});
                     await cacheWriteChain;
                   },
-                  onProgress: (done, count) =>
-                    setStatus(id, {
+                  onRateLimitWait: async (info) => {
+                    if (params.signal?.aborted) return;
+                    if (info.waitSec > 0) {
+                      await setStatus(id, {
+                        stage: `مستني حد الاستخدام (متبقي ~${info.waitSec} ث)`,
+                        rateLimitWaitUntil: info.untilMs,
+                        rateLimitModel: info.model || undefined,
+                        chunksDone: lastChunksDone,
+                        chunksTotal: chunks!.length,
+                      });
+                    } else {
+                      await setStatus(id, {
+                        stage: `بفرّغ الكلام (${lastChunksDone}/${chunks!.length})`,
+                        rateLimitWaitUntil: null,
+                        rateLimitModel: undefined,
+                      });
+                    }
+                  },
+                  onProgress: (done, count) => {
+                    lastChunksDone = done;
+                    if (params.signal?.aborted) return;
+                    return setStatus(id, {
                       stage: `بفرّغ الكلام (${done}/${count})`,
                       progress: 16 + Math.round((done / count) * 44),
-                    }),
+                      chunksDone: done,
+                      chunksTotal: count,
+                      rateLimitWaitUntil: null,
+                      rateLimitModel: undefined,
+                    });
+                  },
                 }),
               {
                 trackGemini: true,
@@ -1824,6 +1861,10 @@ async function processLecture(
     });
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
+    if (params.signal?.aborted || message === '__JOB_ABORTED__') {
+      console.warn(`[lecture:${id}] aborted by watchdog`);
+      return;
+    }
     console.error(`[lecture:${id}]`, message);
     if (transcriptExposed) {
       await setStatus(id, {
@@ -2304,7 +2345,7 @@ async function finalizeAndQueueLecture(params: {
     };
     await setStatus(id, meta);
 
-    enqueueLecture(id, () =>
+    enqueueLecture(id, (signal) =>
       processLecture(id, {
         title,
         mediaPath,
@@ -2320,6 +2361,7 @@ async function finalizeAndQueueLecture(params: {
         extractVideoSlides: params.extractVideoSlides !== false,
         autoTitlePending,
         driveUploadMs: params.driveUploadMs,
+        signal,
       })
     );
     return id;
@@ -2669,7 +2711,7 @@ app.post('/api/uploads/:uploadId/reprocess-video/:id', async (req, res) => {
     await setStatus(id, updatedMeta);
     await uploadManager.removeSession(session.id);
 
-    enqueueLecture(id, () =>
+    enqueueLecture(id, (signal) =>
       processLecture(id, {
         title,
         mediaPath,
@@ -2680,6 +2722,7 @@ app.post('/api/uploads/:uploadId/reprocess-video/:id', async (req, res) => {
         hasAudio: true,
         hasSlides: false,
         extractVideoSlides: true,
+        signal,
       })
     );
     res.json({ ok: true, id });
@@ -2822,6 +2865,65 @@ app.get('/api/lectures/:id', async (req, res) => {
         ? fs.existsSync(path.join(dir, 'audio.mp3')) && (!hasSlides || hasSavedDeck)
         : hasSavedDeck;
     }
+
+    if (meta.status === 'processing' || meta.status === 'failed') {
+      const cacheFile = path.join(dir, 'chunksCache.json');
+      if (fs.existsSync(cacheFile)) {
+        try {
+          const cache = await readJson<{
+            chunkCount?: number;
+            segmentsByIndex?: Record<string, TranscriptSegment[]>;
+          }>(cacheFile);
+          let metaRanges: Array<{ offset?: number; length?: number }> = [];
+          const chunksMetaFile = path.join(dir, 'chunksMeta.json');
+          if (fs.existsSync(chunksMetaFile)) {
+            const parsedMeta = await readJson<unknown>(chunksMetaFile).catch(() => null);
+            if (Array.isArray(parsedMeta)) metaRanges = parsedMeta;
+          }
+          const byIdx = cache?.segmentsByIndex || {};
+          const partialChunks = Object.keys(byIdx)
+            .map((k) => Number(k))
+            .filter((n) => Number.isInteger(n) && n >= 0)
+            .sort((a, b) => a - b)
+            .map((idx) => {
+              const segs = Array.isArray(byIdx[String(idx)]) ? byIdx[String(idx)] : [];
+              const text = segs.map((s) => String(s?.text || '').trim()).filter(Boolean).join(' ');
+              const wordCount = text ? text.split(/\s+/).filter(Boolean).length : 0;
+              const range = metaRanges[idx];
+              const startSec =
+                typeof range?.offset === 'number'
+                  ? range.offset
+                  : segs.length
+                  ? segs[0].start || 0
+                  : 0;
+              const endSec =
+                typeof range?.offset === 'number' && typeof range?.length === 'number'
+                  ? range.offset + range.length
+                  : segs.length
+                  ? segs[segs.length - 1].end || startSec
+                  : startSec;
+              return {
+                index: idx + 1,
+                startSec: Number(startSec.toFixed(1)),
+                endSec: Number(endSec.toFixed(1)),
+                text,
+                segmentCount: segs.length,
+                wordCount,
+              };
+            })
+            .filter((c) => c.wordCount > 0 || c.segmentCount > 0);
+          if (partialChunks.length > 0) {
+            meta.partialChunks = partialChunks;
+            meta.chunksDone = Object.keys(byIdx).length;
+            if (typeof cache?.chunkCount === 'number' && cache.chunkCount > 0) {
+              meta.chunksTotal = cache.chunkCount;
+            }
+          }
+        } catch {
+          // ignore partial cache read error
+        }
+      }
+    }
     res.json(meta);
   } catch {
     res.status(404).json({ error: 'المحاضرة مش موجودة' });
@@ -2879,7 +2981,7 @@ app.post('/api/lectures/:id/retry', async (req, res) => {
       progress: 3,
       error: undefined,
     });
-    enqueueLecture(req.params.id, () =>
+    enqueueLecture(req.params.id, (signal) =>
       processLecture(req.params.id, {
         title: meta.title,
         slidesFilePath: savedPpt,
@@ -2890,6 +2992,7 @@ app.post('/api/lectures/:id/retry', async (req, res) => {
         hasAudio,
         hasSlides,
         reuseAudio: true,
+        signal,
       })
     );
     res.json({ ok: true });
@@ -3144,6 +3247,126 @@ app.post('/api/lectures/:id/summarize', async (req, res) => {
   }
 });
 
+interface CachedLectureQaDiskEntry {
+  statusMtimeMs: number;
+  resultMtimeMs: number;
+  slideTextsMtimeMs: number;
+  revision: string;
+  meta: LectureMeta;
+  title: string;
+  courseNorm: string;
+  sectionMode: SectionMode;
+  slideCount: number;
+  hasAudio: boolean;
+  overview?: string;
+  segments: AnalyzedSegment[];
+  slideSummaries: SlideSummary[];
+  slideTexts: string[];
+}
+
+const lectureQaDiskCache = new Map<string, CachedLectureQaDiskEntry>();
+const qaResponseCache = new Map<string, { expiresAt: number; payload: unknown }>();
+const QA_CACHE_TTL_MS = 10 * 60_000;
+const QA_CACHE_MAX_ENTRIES = 200;
+
+function normalizeQaCacheQuestion(q: string): string {
+  return q
+    .toLowerCase()
+    .replace(/[\u064B-\u065F\u0670\u0640]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function getQaCache<T>(key: string): T | null {
+  const hit = qaResponseCache.get(key);
+  if (!hit) return null;
+  if (Date.now() > hit.expiresAt) {
+    qaResponseCache.delete(key);
+    return null;
+  }
+  // Refresh insertion order for LRU eviction.
+  qaResponseCache.delete(key);
+  qaResponseCache.set(key, hit);
+  return hit.payload as T;
+}
+
+function setQaCache(key: string, payload: unknown): void {
+  if (qaResponseCache.size >= QA_CACHE_MAX_ENTRIES) {
+    const oldestKey = qaResponseCache.keys().next().value;
+    if (oldestKey) qaResponseCache.delete(oldestKey);
+  }
+  qaResponseCache.set(key, { expiresAt: Date.now() + QA_CACHE_TTL_MS, payload });
+}
+
+async function statMtimeOrZero(filePath: string): Promise<number> {
+  try {
+    const st = await fsp.stat(filePath);
+    return st.mtimeMs;
+  } catch {
+    return 0;
+  }
+}
+
+async function loadLectureQaFromDisk(id: string): Promise<CachedLectureQaDiskEntry | null> {
+  const dir = safeLectureDir(id);
+  if (!dir) return null;
+  const sPath = statusPath(id);
+  const rPath = path.join(dir, 'result.json');
+  const tPath = path.join(dir, 'slideTexts.json');
+  const [statusMtimeMs, resultMtimeMs, slideTextsMtimeMs] = await Promise.all([
+    statMtimeOrZero(sPath),
+    statMtimeOrZero(rPath),
+    statMtimeOrZero(tPath),
+  ]);
+  if (!statusMtimeMs) return null;
+
+  const cached = lectureQaDiskCache.get(id);
+  if (
+    cached &&
+    cached.statusMtimeMs === statusMtimeMs &&
+    cached.resultMtimeMs === resultMtimeMs &&
+    cached.slideTextsMtimeMs === slideTextsMtimeMs
+  ) {
+    return cached;
+  }
+
+  try {
+    const meta = await readJson<LectureMeta>(sPath);
+    if (!resultMtimeMs) {
+      lectureQaDiskCache.delete(id);
+      return null;
+    }
+    const [result, rawSlideTexts] = await Promise.all([
+      readJson<LectureResult>(rPath),
+      slideTextsMtimeMs ? readJson<string[]>(tPath).catch(() => null) : Promise.resolve(null),
+    ]);
+    const slideCount = Math.max(1, result.slideCount || meta.slideCount || 1);
+    const slideTexts = Array.isArray(rawSlideTexts)
+      ? rawSlideTexts
+      : Array.from({ length: slideCount }, () => '');
+    const entry: CachedLectureQaDiskEntry = {
+      statusMtimeMs,
+      resultMtimeMs,
+      slideTextsMtimeMs,
+      revision: `${Math.round(statusMtimeMs)}:${Math.round(resultMtimeMs)}:${Math.round(slideTextsMtimeMs)}`,
+      meta,
+      title: meta.title || 'محاضرة',
+      courseNorm: normalizeCourse(meta.course),
+      sectionMode: result.sectionMode || meta.sectionMode || 'slides',
+      slideCount,
+      hasAudio: Boolean(result.hasAudio ?? meta.hasAudio),
+      overview: typeof result.overview === 'string' ? result.overview.slice(0, 600) : undefined,
+      segments: Array.isArray(result.segments) ? result.segments : [],
+      slideSummaries: Array.isArray(result.slideSummaries) ? result.slideSummaries : [],
+      slideTexts,
+    };
+    lectureQaDiskCache.set(id, entry);
+    return entry;
+  } catch {
+    return null;
+  }
+}
+
 app.post('/api/lectures/:id/ask', async (req, res) => {
   const user = await requireAuth(req, res);
   if (!user) return;
@@ -3168,36 +3391,35 @@ app.post('/api/lectures/:id/ask', async (req, res) => {
     }))
     .filter((h: { text: string }) => h.text.length > 0);
 
-  const dir = safeLectureDir(req.params.id);
   let lectureTitle = 'المحاضرة';
   let sectionMode: SectionMode = 'slides';
   let slideCount = 1;
   let segments: AnalyzedSegment[] = [];
   let slideSummaries: SlideSummary[] = [];
   let slideTexts: string[] = [];
+  let revisionKey = 'cloud';
 
   try {
     let loadedFromDisk = false;
-    if (dir && fs.existsSync(statusPath(req.params.id))) {
+    const diskEntry = await loadLectureQaFromDisk(req.params.id);
+    if (diskEntry) {
+      if (!canAccessLecture(diskEntry.meta, user)) {
+        res.status(404).json({ error: 'المحاضرة مش موجودة' });
+        return;
+      }
+      lectureTitle = diskEntry.title;
+      sectionMode = diskEntry.sectionMode;
+      slideCount = diskEntry.slideCount;
+      segments = diskEntry.segments;
+      slideSummaries = diskEntry.slideSummaries;
+      slideTexts = diskEntry.slideTexts;
+      revisionKey = diskEntry.revision;
+      loadedFromDisk = true;
+    } else if (safeLectureDir(req.params.id) && fs.existsSync(statusPath(req.params.id))) {
       const meta = await readJson<LectureMeta>(statusPath(req.params.id));
       if (!canAccessLecture(meta, user)) {
         res.status(404).json({ error: 'المحاضرة مش موجودة' });
         return;
-      }
-      const resultPath = path.join(dir, 'result.json');
-      if (fs.existsSync(resultPath)) {
-        const result = await readJson<LectureResult>(resultPath);
-        lectureTitle = meta.title || lectureTitle;
-        sectionMode = result.sectionMode || meta.sectionMode || 'slides';
-        slideCount = Math.max(1, result.slideCount || meta.slideCount || 1);
-        segments = Array.isArray(result.segments) ? result.segments : [];
-        slideSummaries = Array.isArray(result.slideSummaries) ? result.slideSummaries : [];
-        try {
-          slideTexts = await readJson<string[]>(path.join(dir, 'slideTexts.json'));
-        } catch {
-          slideTexts = Array.from({ length: slideCount }, () => '');
-        }
-        loadedFromDisk = true;
       }
     }
 
@@ -3216,6 +3438,7 @@ app.post('/api/lectures/:id/ask', async (req, res) => {
       slideTexts = Array.isArray(ctx.slideTexts)
         ? ctx.slideTexts.slice(0, 200).map((t: unknown) => String(t || '').slice(0, 800))
         : [];
+      revisionKey = `cloud:${segments.length}:${slideSummaries.length}`;
     }
 
     if (!segments.length && !slideSummaries.length && !slideTexts.some((t) => t.trim())) {
@@ -3239,6 +3462,22 @@ app.post('/api/lectures/:id/ask', async (req, res) => {
       return;
     }
 
+    const histKey = history.length
+      ? history
+          .map((h: { role: 'user' | 'assistant'; text: string }) => `${h.role[0]}:${normalizeQaCacheQuestion(h.text).slice(0, 60)}`)
+          .join('|')
+      : '';
+    const cacheKey = `lec:${user.uid}:${req.params.id}:${revisionKey}:${normalizeQaCacheQuestion(question)}:${histKey}`;
+    const cachedQa = getQaCache<{
+      answer: string;
+      citations: { slide: number; startSec: number; label: string }[];
+      foundInLecture: boolean;
+    }>(cacheKey);
+    if (cachedQa) {
+      res.json(cachedQa);
+      return;
+    }
+
     const qa = await answerLectureQuestion({
       question,
       lectureTitle,
@@ -3249,6 +3488,7 @@ app.post('/api/lectures/:id/ask', async (req, res) => {
       slideTexts,
       history,
     });
+    setQaCache(cacheKey, qa);
     res.json(qa);
   } catch (err) {
     const message = err instanceof Error ? err.message : 'تعذّر الإجابة عن السؤال حالياً.';
@@ -3289,49 +3529,36 @@ app.post('/api/courses/ask', async (req, res) => {
   try {
     const lectures: CourseQaLectureInput[] = [];
     const seenIds = new Set<string>();
+    const revParts: string[] = [];
 
-    // 1. Load accessible ready lectures for this course directly from server disk.
+    // 1. Load accessible ready lectures for this course in parallel via mtime-validated cache.
     const entries = await fsp.readdir(LECTURES_DIR).catch(() => [] as string[]);
-    for (const entry of entries) {
-      if (!validId(entry) || lectures.length >= 40) continue;
-      const dir = safeLectureDir(entry);
-      if (!dir) continue;
-      const sPath = statusPath(entry);
-      const rPath = path.join(dir, 'result.json');
-      if (!fs.existsSync(sPath) || !fs.existsSync(rPath)) continue;
-      try {
-        const meta = await readJson<LectureMeta>(sPath);
-        if (!canAccessLecture(meta, user)) continue;
-        if (meta.status !== 'done') continue;
-        if (normalizeCourse(meta.course) !== courseName) continue;
-        const result = await readJson<LectureResult>(rPath);
-        const slideCount = Math.max(1, result.slideCount || meta.slideCount || 1);
-        let slideTexts: string[] = [];
-        try {
-          slideTexts = await readJson<string[]>(path.join(dir, 'slideTexts.json'));
-        } catch {
-          slideTexts = Array.from({ length: slideCount }, () => '');
-        }
-        const segments = Array.isArray(result.segments) ? result.segments : [];
-        const slideSummaries = Array.isArray(result.slideSummaries) ? result.slideSummaries : [];
-        if (!segments.length && !slideSummaries.length && !slideTexts.some((t) => String(t || '').trim())) {
-          continue;
-        }
-        seenIds.add(entry);
-        lectures.push({
-          id: entry,
-          title: meta.title || 'محاضرة',
-          sectionMode: result.sectionMode || meta.sectionMode || 'slides',
-          slideCount,
-          hasAudio: Boolean(result.hasAudio ?? meta.hasAudio),
-          overview: typeof result.overview === 'string' ? result.overview.slice(0, 600) : undefined,
-          segments,
-          slideSummaries,
-          slideTexts,
-        });
-      } catch {
-        // skip unreadable lecture folder
+    const validEntries = entries.filter((e) => validId(e));
+    const diskResults = await Promise.all(validEntries.map((id) => loadLectureQaFromDisk(id)));
+    for (let i = 0; i < validEntries.length; i++) {
+      if (lectures.length >= 40) break;
+      const entry = validEntries[i];
+      const d = diskResults[i];
+      if (!d) continue;
+      if (!canAccessLecture(d.meta, user)) continue;
+      if (d.meta.status !== 'done') continue;
+      if (d.courseNorm !== courseName) continue;
+      if (!d.segments.length && !d.slideSummaries.length && !d.slideTexts.some((t) => String(t || '').trim())) {
+        continue;
       }
+      seenIds.add(entry);
+      revParts.push(`${entry}@${d.revision}`);
+      lectures.push({
+        id: entry,
+        title: d.title,
+        sectionMode: d.sectionMode,
+        slideCount: d.slideCount,
+        hasAudio: d.hasAudio,
+        overview: d.overview,
+        segments: d.segments,
+        slideSummaries: d.slideSummaries,
+        slideTexts: d.slideTexts,
+      });
     }
 
     // 2. Include bounded cloud-synced lectures sent by the authenticated client (e.g. after server restart).
@@ -3381,6 +3608,7 @@ app.post('/api/courses/ask', async (req, res) => {
         continue;
       }
       seenIds.add(id);
+      revParts.push(`${id}@c:${segments.length}:${slideSummaries.length}`);
       lectures.push({
         id,
         title,
@@ -3421,12 +3649,26 @@ app.post('/api/courses/ask', async (req, res) => {
       return;
     }
 
+    revParts.sort();
+    const histKey = history.length
+      ? history
+          .map((h: { role: 'user' | 'assistant'; text: string }) => `${h.role[0]}:${normalizeQaCacheQuestion(h.text).slice(0, 60)}`)
+          .join('|')
+      : '';
+    const cacheKey = `course:${user.uid}:${courseName}:${revParts.join(',')}:${normalizeQaCacheQuestion(question)}:${histKey}`;
+    const cachedQa = getQaCache(cacheKey);
+    if (cachedQa) {
+      res.json(cachedQa);
+      return;
+    }
+
     const qa = await answerCourseQuestion({
       courseName,
       question,
       lectures,
       history,
     });
+    setQaCache(cacheKey, qa);
     res.json(qa);
   } catch (err) {
     const message = err instanceof Error ? err.message : 'تعذّر الإجابة عن السؤال حالياً.';

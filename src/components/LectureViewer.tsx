@@ -217,6 +217,7 @@ export function LectureViewer({
 
   const [retrying, setRetrying] = useState(false);
   const [retryError, setRetryError] = useState('');
+  const [expandedPartialChunks, setExpandedPartialChunks] = useState<Record<number, boolean>>({});
 
   const [realigning, setRealigning] = useState(false);
   const [realignError, setRealignError] = useState('');
@@ -3536,84 +3537,272 @@ export function LectureViewer({
         const liveElapsedSec = Number.isFinite(startedMs)
           ? Math.max(0, Math.floor((liveNowMs - startedMs) / 1000))
           : Math.max(0, lecture.elapsedSec || 0);
+        const rateLimitRemSec =
+          typeof lecture.rateLimitWaitUntil === 'number' && lecture.rateLimitWaitUntil > liveNowMs
+            ? Math.ceil((lecture.rateLimitWaitUntil - liveNowMs) / 1000)
+            : 0;
+        const isWaitingRateLimit = rateLimitRemSec > 0 || (lecture.stage || '').includes('مستني حد الاستخدام');
+        const partialChunks = lecture.partialChunks || [];
         return (
-          <div className="rounded-2xl border border-slate-200 bg-white p-5 sm:p-6 dark:border-slate-800 dark:bg-slate-900">
-            <div className="mb-3 flex items-center gap-2 text-base font-bold text-slate-900 dark:text-slate-100">
-              <Loader2 className="h-5 w-5 shrink-0 animate-spin text-indigo-600 dark:text-indigo-400" />
-              <span className="min-w-0 truncate">{lecture.stage || 'بيتعالج'}…</span>
-              <span className="font-num mr-auto text-sm font-semibold text-indigo-600 dark:text-indigo-400">
-                {lecture.progress || 2}%
-              </span>
+          <div className="space-y-4">
+            <div className="rounded-2xl border border-slate-200 bg-white p-5 sm:p-6 dark:border-slate-800 dark:bg-slate-900">
+              <div className="mb-3 flex items-center gap-2 text-base font-bold text-slate-900 dark:text-slate-100">
+                <Loader2
+                  className={`h-5 w-5 shrink-0 animate-spin ${
+                    isWaitingRateLimit
+                      ? 'text-amber-600 dark:text-amber-400'
+                      : 'text-indigo-600 dark:text-indigo-400'
+                  }`}
+                />
+                <span className="min-w-0 truncate">
+                  {isWaitingRateLimit
+                    ? rateLimitRemSec > 0
+                      ? `مستني حد الاستخدام (متبقي ~${formatTime(rateLimitRemSec)})`
+                      : 'مستني حد الاستخدام…'
+                    : `${lecture.stage || 'بيتعالج'}…`}
+                </span>
+                <span className="font-num mr-auto text-sm font-semibold text-indigo-600 dark:text-indigo-400">
+                  {lecture.progress || 2}%
+                </span>
+              </div>
+              <div className="h-2 overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800">
+                <div
+                  className={`h-full transition-all duration-500 ${
+                    isWaitingRateLimit ? 'bg-amber-500' : 'bg-indigo-600'
+                  }`}
+                  style={{ width: `${lecture.progress || 2}%` }}
+                />
+              </div>
+
+              {isWaitingRateLimit && (
+                <div className="mt-3 flex items-start gap-2 rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-900 dark:border-amber-900/70 dark:bg-amber-950/40 dark:text-amber-200">
+                  <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+                  <div className="min-w-0 flex-1 leading-relaxed">
+                    <p className="font-bold">
+                      مستني حد الاستخدام
+                      {rateLimitRemSec > 0 ? (
+                        <>
+                          {' '}· الوقت المتوقع للرجوع:{' '}
+                          <span dir="ltr" className="font-num">
+                            {formatTime(rateLimitRemSec)}
+                          </span>
+                        </>
+                      ) : null}
+                    </p>
+                    <p className="mt-0.5 text-[11px] opacity-90">
+                      لو في موديل احتياطي متاح بيحوّل عليه فوراً. كل المقاطع اللي خلصت محفوظة وتقدر تقراها تحت دلوقتي.
+                    </p>
+                  </div>
+                </div>
+              )}
+
+              <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-300">
+                <span>
+                  الوقت المنقضي:{' '}
+                  <strong dir="ltr" className="font-num text-slate-900 dark:text-slate-100">
+                    {formatTime(liveElapsedSec)}
+                  </strong>
+                </span>
+                <span className="font-semibold text-indigo-700 dark:text-indigo-300">
+                  المرحلة:{' '}
+                  {isWaitingRateLimit
+                    ? rateLimitRemSec > 0
+                      ? `مستني حد الاستخدام (~${formatTime(rateLimitRemSec)})`
+                      : 'مستني حد الاستخدام'
+                    : lecture.stage || 'في الانتظار'}
+                  {!isWaitingRateLimit && lecture.etaLabel ? ` · المتبقي: ${lecture.etaLabel}` : ''}
+                </span>
+              </div>
+              <p className="mt-2 text-xs leading-relaxed text-slate-500 dark:text-slate-400">
+                أول ما التفريغ يخلص هيظهرلك فوراً والملخصات هتكمل في الخلفية من غير ما تستناها.
+              </p>
             </div>
-            <div className="h-2 overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800">
-              <div
-                className="h-full bg-indigo-600 transition-all duration-500"
-                style={{ width: `${lecture.progress || 2}%` }}
-              />
-            </div>
-            <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-300">
-              <span>
-                الوقت المنقضي:{' '}
-                <strong dir="ltr" className="font-num text-slate-900 dark:text-slate-100">
-                  {formatTime(liveElapsedSec)}
-                </strong>
-              </span>
-              <span className="font-semibold text-indigo-700 dark:text-indigo-300">
-                المرحلة: {lecture.stage || 'في الانتظار'}
-                {lecture.etaLabel ? ` · المتبقي: ${lecture.etaLabel}` : ''}
-              </span>
-            </div>
-            <p className="mt-2 text-xs leading-relaxed text-slate-500 dark:text-slate-400">
-              أول ما التفريغ يخلص هيظهرلك فوراً والملخصات هتكمل في الخلفية من غير ما تستناها.
-            </p>
+
+            {partialChunks.length > 0 && (
+              <div className="rounded-2xl border border-slate-200 bg-white p-4 sm:p-5 dark:border-slate-800 dark:bg-slate-900">
+                <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-sm font-bold text-slate-900 dark:text-slate-100">
+                    <FileText className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
+                    <span>
+                      المقاطع اللي خلصت أول بأول ({lecture.chunksDone ?? partialChunks.length}
+                      {lecture.chunksTotal ? `/${lecture.chunksTotal}` : ''})
+                    </span>
+                  </div>
+                  <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                    تقدر تقراها دلوقتي أثناء استكمال الباقي
+                  </span>
+                </div>
+                <div className="max-h-[420px] space-y-2 overflow-y-auto pl-1">
+                  {partialChunks.map((ch) => {
+                    const isExpanded = Boolean(expandedPartialChunks[ch.index]);
+                    const isLong = ch.text.length > 260;
+                    return (
+                      <div
+                        key={ch.index}
+                        className="rounded-xl border border-slate-200/80 bg-slate-50/70 p-3 dark:border-slate-800 dark:bg-slate-950/50"
+                      >
+                        <div className="mb-1.5 flex items-center justify-between gap-2 text-xs">
+                          <span className="font-bold text-slate-800 dark:text-slate-200">
+                            مقطع #{ch.index}{' '}
+                            <span dir="ltr" className="font-num font-medium text-slate-500 dark:text-slate-400">
+                              ({formatTime(ch.startSec)} – {formatTime(ch.endSec)})
+                            </span>
+                          </span>
+                          <span className="font-num text-[11px] text-slate-500 dark:text-slate-400">
+                            {ch.wordCount} كلمة
+                          </span>
+                        </div>
+                        <p className="text-xs leading-relaxed text-slate-700 whitespace-pre-wrap dark:text-slate-300">
+                          {isExpanded || !isLong ? ch.text : `${ch.text.slice(0, 260)}…`}
+                        </p>
+                        {isLong && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setExpandedPartialChunks((prev) => ({
+                                ...prev,
+                                [ch.index]: !prev[ch.index],
+                              }))
+                            }
+                            className="mt-1.5 inline-flex cursor-pointer items-center gap-1 text-[11px] font-semibold text-indigo-600 hover:text-indigo-700 dark:text-indigo-400"
+                          >
+                            {isExpanded ? (
+                              <>
+                                <ChevronUp className="h-3.5 w-3.5" />
+                                إخفاء
+                              </>
+                            ) : (
+                              <>
+                                <ChevronDown className="h-3.5 w-3.5" />
+                                عرض المقطع كامل
+                              </>
+                            )}
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
           </div>
         );
       })()}
 
       {lecture?.status === 'failed' && (
-        <div className="rounded-2xl border border-rose-200 bg-rose-50 p-5 sm:p-6 dark:border-rose-900 dark:bg-rose-950/40">
-          <div className="flex items-start gap-2.5 text-sm font-bold text-rose-800 dark:text-rose-200">
-            <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-rose-600 dark:text-rose-400" />
-            <div className="min-w-0 flex-1 space-y-2">
-              <p>المعالجة فشلت: {lecture.error || 'سبب غير معروف'}</p>
-              <p className="text-xs font-medium leading-relaxed text-rose-700/90 dark:text-rose-300/90">
-                {lecture.canRetry
-                  ? 'ملفاتك لسه محفوظة على السيرفر — تقدر تعيد المحاولة فوراً بدون رفع من جديد.'
-                  : 'المعالجة وقفت قبل حفظ الملفات — راجع صيغة وحجم الملف وحاول ترفعه من الصفحة الرئيسية.'}
-              </p>
-
-              {retryError && (
-                <p className="rounded-lg bg-white/70 px-3 py-1.5 text-xs font-semibold text-rose-700 dark:bg-slate-900/60 dark:text-rose-300">
-                  {retryError}
+        <div className="space-y-4">
+          <div className="rounded-2xl border border-rose-200 bg-rose-50 p-5 sm:p-6 dark:border-rose-900 dark:bg-rose-950/40">
+            <div className="flex items-start gap-2.5 text-sm font-bold text-rose-800 dark:text-rose-200">
+              <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-rose-600 dark:text-rose-400" />
+              <div className="min-w-0 flex-1 space-y-2">
+                <p>المعالجة فشلت: {lecture.error || 'سبب غير معروف'}</p>
+                <p className="text-xs font-medium leading-relaxed text-rose-700/90 dark:text-rose-300/90">
+                  {lecture.canRetry
+                    ? 'ملفاتك لسه محفوظة على السيرفر — تقدر تعيد المحاولة فوراً بدون رفع من جديد.'
+                    : 'المعالجة وقفت قبل حفظ الملفات — راجع صيغة وحجم الملف وحاول ترفعه من الصفحة الرئيسية.'}
                 </p>
-              )}
 
-              <div className="flex flex-wrap items-center gap-2 pt-1">
-                {lecture.canRetry && (
+                {retryError && (
+                  <p className="rounded-lg bg-white/70 px-3 py-1.5 text-xs font-semibold text-rose-700 dark:bg-slate-900/60 dark:text-rose-300">
+                    {retryError}
+                  </p>
+                )}
+
+                <div className="flex flex-wrap items-center gap-2 pt-1">
+                  {lecture.canRetry && (
+                    <button
+                      type="button"
+                      disabled={retrying}
+                      onClick={handleRetry}
+                      className="inline-flex min-h-[42px] cursor-pointer items-center gap-1.5 rounded-xl bg-rose-600 px-4 py-2 text-xs font-bold text-white hover:bg-rose-700 disabled:opacity-50"
+                    >
+                      {retrying ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <RefreshCw className="h-3.5 w-3.5" />
+                      )}
+                      إعادة المحاولة بدون رفع تاني
+                    </button>
+                  )}
                   <button
                     type="button"
-                    disabled={retrying}
-                    onClick={handleRetry}
-                    className="inline-flex min-h-[42px] cursor-pointer items-center gap-1.5 rounded-xl bg-rose-600 px-4 py-2 text-xs font-bold text-white hover:bg-rose-700 disabled:opacity-50"
+                    onClick={onBack}
+                    className="min-h-[42px] cursor-pointer rounded-xl border border-slate-200 bg-white px-4 py-2 text-xs font-bold text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
                   >
-                    {retrying ? (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                    ) : (
-                      <RefreshCw className="h-3.5 w-3.5" />
-                    )}
-                    إعادة المحاولة بدون رفع تاني
+                    العودة للرئيسية
                   </button>
-                )}
-                <button
-                  type="button"
-                  onClick={onBack}
-                  className="min-h-[42px] cursor-pointer rounded-xl border border-slate-200 bg-white px-4 py-2 text-xs font-bold text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
-                >
-                  العودة للرئيسية
-                </button>
+                </div>
               </div>
             </div>
           </div>
+
+          {lecture.partialChunks && lecture.partialChunks.length > 0 && (
+            <div className="rounded-2xl border border-slate-200 bg-white p-4 sm:p-5 dark:border-slate-800 dark:bg-slate-900">
+              <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-sm font-bold text-slate-900 dark:text-slate-100">
+                  <FileText className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
+                  <span>
+                    المقاطع المحفوظة ({lecture.chunksDone ?? lecture.partialChunks.length}
+                    {lecture.chunksTotal ? `/${lecture.chunksTotal}` : ''})
+                  </span>
+                </div>
+                <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                  تقدر تقراها دلوقتي — ولما تعيد المحاولة هتكمل من بعدها
+                </span>
+              </div>
+              <div className="max-h-[480px] space-y-2 overflow-y-auto pl-1">
+                {lecture.partialChunks.map((ch) => {
+                  const isExpanded = Boolean(expandedPartialChunks[ch.index]);
+                  const isLong = ch.text.length > 260;
+                  return (
+                    <div
+                      key={ch.index}
+                      className="rounded-xl border border-slate-200/80 bg-slate-50/70 p-3 dark:border-slate-800 dark:bg-slate-950/50"
+                    >
+                      <div className="mb-1.5 flex items-center justify-between gap-2 text-xs">
+                        <span className="font-bold text-slate-800 dark:text-slate-200">
+                          مقطع #{ch.index}{' '}
+                          <span dir="ltr" className="font-num font-medium text-slate-500 dark:text-slate-400">
+                            ({formatTime(ch.startSec)} – {formatTime(ch.endSec)})
+                          </span>
+                        </span>
+                        <span className="font-num text-[11px] text-slate-500 dark:text-slate-400">
+                          {ch.wordCount} كلمة
+                        </span>
+                      </div>
+                      <p className="text-xs leading-relaxed text-slate-700 whitespace-pre-wrap dark:text-slate-300">
+                        {isExpanded || !isLong ? ch.text : `${ch.text.slice(0, 260)}…`}
+                      </p>
+                      {isLong && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setExpandedPartialChunks((prev) => ({
+                              ...prev,
+                              [ch.index]: !prev[ch.index],
+                            }))
+                          }
+                          className="mt-1.5 inline-flex cursor-pointer items-center gap-1 text-[11px] font-semibold text-indigo-600 hover:text-indigo-700 dark:text-indigo-400"
+                        >
+                          {isExpanded ? (
+                            <>
+                              <ChevronUp className="h-3.5 w-3.5" />
+                              إخفاء
+                            </>
+                          ) : (
+                            <>
+                              <ChevronDown className="h-3.5 w-3.5" />
+                              عرض المقطع كامل
+                            </>
+                          )}
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
         </div>
       )}
 

@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { User } from 'firebase/auth';
 import {
   AlertCircle,
@@ -84,10 +84,11 @@ export function AskCoursePanel({
   const [loading, setLoading] = useState(false);
   const [preparingCloud, setPreparingCloud] = useState(false);
   const cloudCacheRef = useRef<Map<string, CloudLecturePayload | null>>(new Map());
+  const cloudInFlightRef = useRef<Promise<CloudLecturePayload[]> | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const endRef = useRef<HTMLDivElement | null>(null);
 
-  async function buildCloudPayloads(): Promise<CloudLecturePayload[]> {
+  async function buildCloudPayloads(showSpinner = true): Promise<CloudLecturePayload[]> {
     if (!user?.uid) return [];
     const cloudOnly = readyLectures
       .filter((l) => !serverLectureIds.has(l.id))
@@ -98,71 +99,93 @@ export function AskCoursePanel({
       (l) => !cloudCacheRef.current.has(`${user.uid}:${l.id}`)
     );
     if (missing.length > 0) {
-      setPreparingCloud(true);
-      try {
-        await Promise.all(
-          missing.map(async (lec) => {
-            const cacheKey = `${user.uid}:${lec.id}`;
-            try {
-              const detail = await getCloudLectureDetail(user.uid, lec.id);
-              const res = detail?.result;
-              if (!detail || !res) {
-                cloudCacheRef.current.set(cacheKey, null);
-                return;
-              }
-              const slideCount = Math.max(1, res.slideCount || detail.slideCount || 1);
-              const slideTexts = Array.from({ length: Math.min(150, slideCount) }, (_, idx) => {
-                const asset = res.slideAssets?.find((a) => Number(a.slide) === idx + 1);
-                return String(asset?.text || '').slice(0, 400);
-              });
-              const segments = (res.segments || [])
-                .filter((s) => s && s.text && s.text.trim().length > 0)
-                .slice(0, 260)
-                .map((s) => ({
-                  slide: Math.max(1, Math.min(slideCount, Number(s.slide || 1))),
-                  start: Math.max(0, Number(s.start || 0)),
-                  end: Math.max(0, Number(s.end || s.start || 0)),
-                  text: String(s.text || '').slice(0, 320),
-                  important: Boolean(s.important),
-                }));
-              const slideSummaries = (res.slideSummaries || [])
-                .slice(0, 150)
-                .map((s) => ({
-                  slide: Math.max(1, Math.min(slideCount, Number(s.slide || 1))),
-                  ...(s.title ? { title: String(s.title).slice(0, 140) } : {}),
-                  ...(s.takeaway ? { takeaway: String(s.takeaway).slice(0, 320) } : {}),
-                  bullets: Array.isArray(s.bullets)
-                    ? s.bullets.slice(0, 5).map((b) => String(b || '').slice(0, 240))
-                    : [],
-                  ...(s.examTip ? { examTip: String(s.examTip).slice(0, 240) } : {}),
-                }));
+      if (cloudInFlightRef.current) {
+        if (showSpinner) setPreparingCloud(true);
+        try {
+          await cloudInFlightRef.current;
+        } finally {
+          if (showSpinner) setPreparingCloud(false);
+        }
+      } else {
+        if (showSpinner) setPreparingCloud(true);
+        const task = (async () => {
+          await Promise.all(
+            missing.map(async (lec) => {
+              const cacheKey = `${user.uid}:${lec.id}`;
+              try {
+                const detail = await getCloudLectureDetail(user.uid, lec.id);
+                const res = detail?.result;
+                if (!detail || !res) {
+                  cloudCacheRef.current.set(cacheKey, null);
+                  return;
+                }
+                const slideCount = Math.max(1, res.slideCount || detail.slideCount || 1);
+                const assetMap = new Map<number, string>();
+                for (const a of res.slideAssets || []) {
+                  const s = Number(a.slide);
+                  if (Number.isFinite(s) && !assetMap.has(s)) {
+                    assetMap.set(s, String(a.text || '').slice(0, 400));
+                  }
+                }
+                const slideTexts = Array.from(
+                  { length: Math.min(150, slideCount) },
+                  (_, idx) => assetMap.get(idx + 1) || ''
+                );
+                const segments = (res.segments || [])
+                  .filter((s) => s && s.text && s.text.trim().length > 0)
+                  .slice(0, 260)
+                  .map((s) => ({
+                    slide: Math.max(1, Math.min(slideCount, Number(s.slide || 1))),
+                    start: Math.max(0, Number(s.start || 0)),
+                    end: Math.max(0, Number(s.end || s.start || 0)),
+                    text: String(s.text || '').slice(0, 320),
+                    important: Boolean(s.important),
+                  }));
+                const slideSummaries = (res.slideSummaries || [])
+                  .slice(0, 150)
+                  .map((s) => ({
+                    slide: Math.max(1, Math.min(slideCount, Number(s.slide || 1))),
+                    ...(s.title ? { title: String(s.title).slice(0, 140) } : {}),
+                    ...(s.takeaway ? { takeaway: String(s.takeaway).slice(0, 320) } : {}),
+                    bullets: Array.isArray(s.bullets)
+                      ? s.bullets.slice(0, 5).map((b) => String(b || '').slice(0, 240))
+                      : [],
+                    ...(s.examTip ? { examTip: String(s.examTip).slice(0, 240) } : {}),
+                  }));
 
-              if (
-                !segments.length &&
-                !slideSummaries.length &&
-                !slideTexts.some((t) => t.trim())
-              ) {
-                cloudCacheRef.current.set(cacheKey, null);
-                return;
+                if (
+                  !segments.length &&
+                  !slideSummaries.length &&
+                  !slideTexts.some((t) => t.trim())
+                ) {
+                  cloudCacheRef.current.set(cacheKey, null);
+                  return;
+                }
+                cloudCacheRef.current.set(cacheKey, {
+                  id: detail.id,
+                  title: detail.title || lec.title || 'محاضرة',
+                  sectionMode: res.sectionMode || detail.sectionMode || 'slides',
+                  slideCount,
+                  hasAudio: Boolean(res.hasAudio || detail.hasAudio),
+                  ...(res.overview ? { overview: String(res.overview).slice(0, 600) } : {}),
+                  segments,
+                  slideSummaries,
+                  slideTexts,
+                });
+              } catch {
+                // skip unreadable cloud lecture and continue with the rest
               }
-              cloudCacheRef.current.set(cacheKey, {
-                id: detail.id,
-                title: detail.title || lec.title || 'محاضرة',
-                sectionMode: res.sectionMode || detail.sectionMode || 'slides',
-                slideCount,
-                hasAudio: Boolean(res.hasAudio || detail.hasAudio),
-                ...(res.overview ? { overview: String(res.overview).slice(0, 600) } : {}),
-                segments,
-                slideSummaries,
-                slideTexts,
-              });
-            } catch {
-              // skip unreadable cloud lecture and continue with the rest
-            }
-          })
-        );
-      } finally {
-        setPreparingCloud(false);
+            })
+          );
+          return [] as CloudLecturePayload[];
+        })();
+        cloudInFlightRef.current = task;
+        try {
+          await task;
+        } finally {
+          cloudInFlightRef.current = null;
+          if (showSpinner) setPreparingCloud(false);
+        }
       }
     }
 
@@ -173,6 +196,12 @@ export function AskCoursePanel({
     }
     return out;
   }
+
+  useEffect(() => {
+    if (!user?.uid || readyLectures.length === 0) return;
+    void buildCloudPayloads(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [user?.uid, courseName, readyLectures.length]);
 
   async function submitQuestion(rawQ: string) {
     const question = rawQ.trim();
