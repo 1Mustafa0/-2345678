@@ -37,6 +37,7 @@ import {
   deleteCloudLecture,
   listCloudCourses,
   listCloudLectures,
+  loadCloudCheckpointChunks,
   migrateCloudPriorityBoard,
   renameCloudCourse,
   saveCloudCourse,
@@ -524,6 +525,7 @@ export function HomeView({
         ) ||
         /^محاضرة\s*(?:بدون عنوان|مستعادة|مسجلة|قيد التسمية)?…?\s*$/.test(rawResumeTitle);
 
+      const ckpt = await loadCloudCheckpointChunks(user.uid, lec.id).catch(() => null);
       const startedId = await uploadLectureChunked({
         lectureId: lec.id,
         title: resumeTitleLooksLikeFile ? '' : rawResumeTitle,
@@ -532,10 +534,16 @@ export function HomeView({
         mediaFile,
         slidesFile,
         extractVideoSlides: lec.slidesSourceType === 'video' || !lec.hasSlides,
+        ...(ckpt && ckpt.completedIndices.length > 0
+          ? { checkpointChunks: { segmentsByIndex: ckpt.segmentsByIndex } }
+          : {}),
         onProgress: (pct) => {
           setResumingMap((prev) => ({
             ...prev,
-            [lec.id]: `جاري الإرسال للمعالجة ${pct}%`,
+            [lec.id]:
+              ckpt && ckpt.completedIndices.length > 0
+                ? `جاري الاستكمال من ${ckpt.completedIndices.length} جزء محفوظ · ${pct}%`
+                : `جاري الإرسال للمعالجة ${pct}%`,
           }));
         },
       });

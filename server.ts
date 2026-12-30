@@ -1348,16 +1348,23 @@ async function processLecture(
             }
 
             let cachedByIndex: Record<number, TranscriptSegment[]> = {};
-            if (params.reuseAudio && fs.existsSync(cacheFile)) {
+            if (fs.existsSync(cacheFile)) {
               try {
                 const rawCache = await readJson<{
                   chunkCount?: number;
                   segmentsByIndex?: Record<string, TranscriptSegment[]>;
                 }>(cacheFile);
-                if (rawCache.chunkCount === chunks.length && rawCache.segmentsByIndex) {
+                const countMatches =
+                  !rawCache.chunkCount || rawCache.chunkCount === chunks.length;
+                if (countMatches && rawCache.segmentsByIndex) {
                   for (const [k, v] of Object.entries(rawCache.segmentsByIndex)) {
                     const idx = Number(k);
-                    if (Number.isInteger(idx) && Array.isArray(v)) {
+                    if (
+                      Number.isInteger(idx) &&
+                      idx >= 0 &&
+                      idx < chunks.length &&
+                      Array.isArray(v)
+                    ) {
                       cachedByIndex[idx] = v;
                     }
                   }
@@ -1368,11 +1375,17 @@ async function processLecture(
             }
 
             const alreadyDone = Object.keys(cachedByIndex).length;
+            let firstMissingIdx = 0;
+            while (firstMissingIdx < chunks.length && cachedByIndex[firstMissingIdx]) {
+              firstMissingIdx += 1;
+            }
             let lastChunksDone = alreadyDone;
             await setStatus(id, {
               stage:
-                alreadyDone > 0
-                  ? `بكمل التفريغ (${alreadyDone}/${chunks.length})`
+                alreadyDone > 0 && firstMissingIdx < chunks.length
+                  ? `بكمل التفريغ (${alreadyDone}/${chunks.length} — بدء من مقطع ${firstMissingIdx + 1})`
+                  : alreadyDone >= chunks.length
+                  ? `بكمّل تجهيز التفريغ (${alreadyDone}/${chunks.length})`
                   : `بفرّغ الكلام (${chunks.length} أجزاء)`,
               progress: 16 + Math.round((alreadyDone / Math.max(1, chunks.length)) * 44),
               chunksDone: alreadyDone,
@@ -1874,7 +1887,13 @@ async function processLecture(
         timing: buildTimingSnapshot(),
       });
     } else {
-      await setStatus(id, { status: 'failed', error: message, timing: buildTimingSnapshot() });
+      const isQuotaErr = /429|حد الاستخدام|الحد الأقصى|quota/i.test(message);
+      await setStatus(id, {
+        status: 'failed',
+        error: message,
+        ...(!isQuotaErr ? { rateLimitWaitUntil: null, rateLimitModel: undefined } : {}),
+        timing: buildTimingSnapshot(),
+      });
     }
   } finally {
     await Promise.all([
@@ -2190,6 +2209,87 @@ app.get('/api/search', async (req, res) => {
   res.json(hits);
 });
 
+interface IncomingCheckpointChunks {
+  chunkCount?: number;
+  segmentsByIndex: Record<string, TranscriptSegment[]>;
+}
+
+function sanitizeCheckpointChunksInput(raw: unknown): IncomingCheckpointChunks | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as { chunkCount?: unknown; segmentsByIndex?: unknown };
+  if (!obj.segmentsByIndex || typeof obj.segmentsByIndex !== 'object') return null;
+  const clean: Record<string, TranscriptSegment[]> = {};
+  let accepted = 0;
+  for (const [k, v] of Object.entries(obj.segmentsByIndex as Record<string, unknown>)) {
+    if (!/^\d{1,3}$/.test(k)) continue;
+    const idx = Number(k);
+    if (!Number.isInteger(idx) || idx < 0 || idx > 199 || !Array.isArray(v)) continue;
+    const segs: TranscriptSegment[] = [];
+    for (const rawSeg of v.slice(0, 150)) {
+      if (!rawSeg || typeof rawSeg !== 'object') continue;
+      const rs = rawSeg as { start?: unknown; end?: unknown; text?: unknown; low?: unknown };
+      const text = String(rs.text || '').trim().slice(0, 1200);
+      if (!text) continue;
+      const start = Number.isFinite(Number(rs.start)) ? Math.max(0, Number(rs.start)) : 0;
+      const end = Number.isFinite(Number(rs.end)) ? Math.max(start, Number(rs.end)) : start;
+      segs.push({ start, end, text, ...(rs.low ? { low: true } : {}) });
+    }
+    if (segs.length > 0 || v.length === 0) {
+      clean[String(idx)] = segs;
+      accepted += 1;
+    }
+  }
+  if (accepted === 0) return null;
+  const rawCount = Number(obj.chunkCount);
+  const chunkCount =
+    Number.isInteger(rawCount) && rawCount > 0 && rawCount <= 200 ? rawCount : undefined;
+  return { ...(chunkCount ? { chunkCount } : {}), segmentsByIndex: clean };
+}
+
+async function mergeChunksCacheAtomic(
+  dir: string,
+  incoming: IncomingCheckpointChunks
+): Promise<{ chunkCount: number; doneCount: number; firstMissingIndex: number }> {
+  const cacheFile = path.join(dir, 'chunksCache.json');
+  let existingCount = 0;
+  const merged: Record<string, TranscriptSegment[]> = {};
+  if (fs.existsSync(cacheFile)) {
+    try {
+      const cur = await readJson<{
+        chunkCount?: number;
+        segmentsByIndex?: Record<string, TranscriptSegment[]>;
+      }>(cacheFile);
+      if (typeof cur.chunkCount === 'number' && cur.chunkCount > 0) {
+        existingCount = cur.chunkCount;
+      }
+      if (cur.segmentsByIndex && typeof cur.segmentsByIndex === 'object') {
+        for (const [k, v] of Object.entries(cur.segmentsByIndex)) {
+          if (/^\d{1,3}$/.test(k) && Array.isArray(v)) merged[k] = v;
+        }
+      }
+    } catch {
+      // ignore corrupted partial cache
+    }
+  }
+  for (const [k, v] of Object.entries(incoming.segmentsByIndex)) {
+    // Preserve any existing chunk already on disk; only fill missing indices.
+    if (!merged[k]) merged[k] = v;
+  }
+  const chunkCount = incoming.chunkCount || existingCount || 0;
+  await writeJsonAtomic(cacheFile, {
+    ...(chunkCount > 0 ? { chunkCount } : {}),
+    segmentsByIndex: merged,
+  });
+  const doneIndices = Object.keys(merged)
+    .map((k) => Number(k))
+    .filter((n) => Number.isInteger(n) && n >= 0)
+    .sort((a, b) => a - b);
+  let firstMissingIndex = 0;
+  const doneSet = new Set(doneIndices);
+  while (doneSet.has(firstMissingIndex)) firstMissingIndex += 1;
+  return { chunkCount, doneCount: doneIndices.length, firstMissingIndex };
+}
+
 async function finalizeAndQueueLecture(params: {
   ownerUid: string;
   rawTitle: unknown;
@@ -2205,6 +2305,7 @@ async function finalizeAndQueueLecture(params: {
   extractVideoSlides?: boolean;
   requestedLectureId?: string;
   driveUploadMs?: number;
+  checkpointChunks?: IncomingCheckpointChunks | null;
 }): Promise<string> {
   if (!MOCK && !process.env.GEMINI_API_KEY) {
     throw Object.assign(
@@ -2343,6 +2444,14 @@ async function finalizeAndQueueLecture(params: {
         : {}),
       ...(MOCK ? { demo: true } : {}),
     };
+    if (params.checkpointChunks) {
+      const seeded = await mergeChunksCacheAtomic(dir, params.checkpointChunks).catch(() => null);
+      if (seeded && seeded.doneCount > 0) {
+        meta.chunksDone = seeded.doneCount;
+        if (seeded.chunkCount > 0) meta.chunksTotal = seeded.chunkCount;
+        meta.stage = `بكمل التفريغ (${seeded.doneCount} جزء محفوظ من السحابة)`;
+      }
+    }
     await setStatus(id, meta);
 
     enqueueLecture(id, (signal) =>
@@ -2551,6 +2660,7 @@ app.post('/api/uploads/:uploadId/complete', async (req, res) => {
       extractVideoSlides: session.extractVideoSlides !== false,
       requestedLectureId: session.lectureId,
       driveUploadMs: session.driveUploadMs,
+      checkpointChunks: sanitizeCheckpointChunksInput(req.body?.checkpointChunks),
     });
     await uploadManager.removeSession(session.id);
     res.json({ id });
@@ -2930,6 +3040,86 @@ app.get('/api/lectures/:id', async (req, res) => {
   }
 });
 
+app.get('/api/lectures/:id/chunks-cache', async (req, res) => {
+  const user = await requireAuth(req, res);
+  if (!user) return;
+  const dir = safeLectureDir(req.params.id);
+  if (!dir || !fs.existsSync(statusPath(req.params.id))) {
+    res.status(404).json({ error: 'المحاضرة مش موجودة' });
+    return;
+  }
+  try {
+    const meta = await readJson<LectureMeta>(statusPath(req.params.id));
+    if (!canAccessLecture(meta, user)) {
+      res.status(404).json({ error: 'المحاضرة مش موجودة' });
+      return;
+    }
+    const cacheFile = path.join(dir, 'chunksCache.json');
+    if (!fs.existsSync(cacheFile)) {
+      res.json({
+        chunkCount: meta.chunksTotal || 0,
+        segmentsByIndex: {},
+        completedIndices: [],
+        firstMissingIndex: 0,
+      });
+      return;
+    }
+    const rawCache = await readJson<{
+      chunkCount?: number;
+      segmentsByIndex?: Record<string, TranscriptSegment[]>;
+    }>(cacheFile);
+    const byIdx = rawCache?.segmentsByIndex || {};
+    const completedIndices = Object.keys(byIdx)
+      .map((k) => Number(k))
+      .filter((n) => Number.isInteger(n) && n >= 0 && Array.isArray(byIdx[String(n)]))
+      .sort((a, b) => a - b);
+    const doneSet = new Set(completedIndices);
+    let firstMissingIndex = 0;
+    while (doneSet.has(firstMissingIndex)) firstMissingIndex += 1;
+    res.json({
+      chunkCount:
+        typeof rawCache?.chunkCount === 'number' && rawCache.chunkCount > 0
+          ? rawCache.chunkCount
+          : meta.chunksTotal || 0,
+      segmentsByIndex: byIdx,
+      completedIndices,
+      firstMissingIndex,
+    });
+  } catch {
+    res.status(500).json({ error: 'تعذّر قراءة المقاطع المحفوظة.' });
+  }
+});
+
+app.post('/api/lectures/:id/restore-chunks', async (req, res) => {
+  const user = await requireAuth(req, res);
+  if (!user) return;
+  const dir = safeLectureDir(req.params.id);
+  if (!dir || !fs.existsSync(statusPath(req.params.id))) {
+    res.status(404).json({ error: 'المحاضرة مش موجودة' });
+    return;
+  }
+  try {
+    const meta = await readJson<LectureMeta>(statusPath(req.params.id));
+    if (!canAccessLecture(meta, user)) {
+      res.status(404).json({ error: 'المحاضرة مش موجودة' });
+      return;
+    }
+    const incoming = sanitizeCheckpointChunksInput(req.body?.checkpointChunks ?? req.body);
+    if (!incoming) {
+      res.status(400).json({ error: 'لا توجد مقاطع صالحة للاسترجاع.' });
+      return;
+    }
+    const merged = await mergeChunksCacheAtomic(dir, incoming);
+    await setStatus(req.params.id, {
+      chunksDone: merged.doneCount,
+      ...(merged.chunkCount > 0 ? { chunksTotal: merged.chunkCount } : {}),
+    });
+    res.json({ ok: true, ...merged });
+  } catch {
+    res.status(500).json({ error: 'تعذّر استرجاع المقاطع المحفوظة.' });
+  }
+});
+
 app.post('/api/lectures/:id/retry', async (req, res) => {
   const user = await requireAuth(req, res);
   if (!user) return;
@@ -2972,13 +3162,23 @@ app.post('/api/lectures/:id/retry', async (req, res) => {
       return;
     }
 
+    const incomingCkpt = sanitizeCheckpointChunksInput(req.body?.checkpointChunks);
+    let restoredInfo: { chunkCount: number; doneCount: number; firstMissingIndex: number } | null = null;
+    if (incomingCkpt) {
+      restoredInfo = await mergeChunksCacheAtomic(dir, incomingCkpt).catch(() => null);
+    }
+
     const slideTexts = hasSlides && fs.existsSync(textsFile) ? await readJson<string[]>(textsFile) : [];
     const language: LectureLanguage =
       meta.language === 'ar' || meta.language === 'en' ? meta.language : 'auto';
     await setStatus(req.params.id, {
       status: 'processing',
-      stage: 'في انتظار إعادة المحاولة',
+      stage:
+        restoredInfo && restoredInfo.doneCount > 0
+          ? `في انتظار استكمال التفريغ (${restoredInfo.doneCount} جزء محفوظ)`
+          : 'في انتظار إعادة المحاولة',
       progress: 3,
+      ...(restoredInfo && restoredInfo.doneCount > 0 ? { chunksDone: restoredInfo.doneCount } : {}),
       error: undefined,
     });
     enqueueLecture(req.params.id, (signal) =>

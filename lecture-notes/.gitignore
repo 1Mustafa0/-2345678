@@ -1,3 +1,11 @@
-node_modules
-data
-.env
+node_modules/
+data/
+backups/
+*.zip
+*.tar.gz
+*.bak
+.media_secret
+مفتاح/
+.env*
+!.env.example
+

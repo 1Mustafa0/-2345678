@@ -1,5 +1,5 @@
 import { getIdTokenHeader } from './firebase';
-import type { LectureLanguage } from '../types/lecture';
+import type { LectureLanguage, TranscriptSegment } from '../types/lecture';
 
 const FALLBACK_CHUNK_SIZE = 8 * 1024 * 1024; // 8 MB
 const MAX_CHUNK_RETRIES = 3;
@@ -144,6 +144,10 @@ export async function uploadLectureChunked(params: {
   slideTexts?: string[];
   extractVideoSlides?: boolean;
   driveUploadMs?: number;
+  checkpointChunks?: {
+    chunkCount?: number;
+    segmentsByIndex: Record<string, TranscriptSegment[]>;
+  };
   onProgress: (pct: number, label: string) => void;
 }): Promise<string> {
   const {
@@ -156,6 +160,7 @@ export async function uploadLectureChunked(params: {
     slideTexts,
     extractVideoSlides,
     driveUploadMs,
+    checkpointChunks,
     onProgress,
   } = params;
   const totalBytes = (mediaFile?.size || 0) + (slidesFile?.size || 0);
@@ -232,6 +237,9 @@ export async function uploadLectureChunked(params: {
       const completeRes = await fetch(`/api/uploads/${encodeURIComponent(uploadId)}/complete`, {
         method: 'POST',
         headers: completeHeaders,
+        ...(checkpointChunks && Object.keys(checkpointChunks.segmentsByIndex || {}).length > 0
+          ? { body: JSON.stringify({ checkpointChunks }) }
+          : {}),
       });
       if (!completeRes.ok) {
         const msg = await parseErrorMessage(

@@ -22,6 +22,7 @@ import type {
   SharedLecturePayload,
   SlideSummary,
   StudyKit,
+  TranscriptSegment,
 } from '../types/lecture';
 import { db, handleFirestoreError, OperationType } from './firebase';
 import type { Theme } from './theme';
@@ -904,6 +905,119 @@ export async function saveCloudTranscriptChunks(
   }
 }
 
+export interface CheckpointChunksPayload {
+  chunkCount?: number;
+  segmentsByIndex: Record<string, TranscriptSegment[]>;
+}
+
+const CHECKPOINT_DOC_PREFIX = 'ckpt_';
+const MAX_CHECKPOINT_SEGMENTS = 150;
+
+function compactSegmentsForCheckpoint(raw: TranscriptSegment[]): TranscriptSegment[] {
+  const valid = (raw || [])
+    .filter((s) => s && typeof s.text === 'string' && s.text.trim().length > 0)
+    .map((s) => ({
+      start: Number.isFinite(Number(s.start)) ? Math.max(0, Number(s.start)) : 0,
+      end: Number.isFinite(Number(s.end)) ? Math.max(0, Number(s.end)) : 0,
+      text: String(s.text || '').trim().slice(0, 1200),
+      ...(s.low ? { low: true } : {}),
+    }));
+  if (valid.length <= MAX_CHECKPOINT_SEGMENTS) return valid;
+  // Merge adjacent segments so Firestore's 150-item rule is honored with zero lost text.
+  const out: TranscriptSegment[] = [];
+  const groupSize = Math.ceil(valid.length / MAX_CHECKPOINT_SEGMENTS);
+  for (let i = 0; i < valid.length; i += groupSize) {
+    const slice = valid.slice(i, i + groupSize);
+    const mergedText = slice.map((x) => x.text).join(' ').trim().slice(0, 1200);
+    if (!mergedText) continue;
+    out.push({
+      start: slice[0].start,
+      end: slice[slice.length - 1].end,
+      text: mergedText,
+      ...(slice.some((x) => x.low) ? { low: true } : {}),
+    });
+  }
+  return out.slice(0, MAX_CHECKPOINT_SEGMENTS);
+}
+
+/**
+ * Persist a single completed raw transcription chunk outside the server disk
+ * using the existing owner-locked `transcriptChunks` subcollection (`ckpt_000`..).
+ * Automatically removed when `saveCloudTranscriptChunks` writes the final transcript.
+ */
+export async function saveCloudCheckpointChunk(
+  uid: string,
+  lectureId: string,
+  chunkIndex: number,
+  segments: TranscriptSegment[],
+  lectureStub?: Parameters<typeof ensureCloudLectureDoc>[1]
+): Promise<boolean> {
+  if (!Number.isInteger(chunkIndex) || chunkIndex < 0 || chunkIndex > 199) return false;
+  const lecId = safeDocId(lectureId);
+  const docId = `${CHECKPOINT_DOC_PREFIX}${String(chunkIndex).padStart(3, '0')}`;
+  const path = `users/${uid}/lectures/${lecId}/transcriptChunks/${docId}`;
+  const compact = compactSegmentsForCheckpoint(segments);
+  try {
+    if (lectureStub) {
+      await ensureCloudLectureDoc(uid, lectureStub);
+    }
+    await setDoc(doc(db, 'users', uid, 'lectures', lecId, 'transcriptChunks', docId), {
+      ownerId: uid,
+      chunkIndex,
+      segments: compact,
+      updatedAt: serverTimestamp(),
+    });
+    return true;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+/**
+ * Load any in-progress raw transcription chunk checkpoints saved to Firestore.
+ */
+export async function loadCloudCheckpointChunks(
+  uid: string,
+  lectureId: string
+): Promise<{
+  segmentsByIndex: Record<string, TranscriptSegment[]>;
+  completedIndices: number[];
+}> {
+  const lecId = safeDocId(lectureId);
+  const path = `users/${uid}/lectures/${lecId}/transcriptChunks`;
+  try {
+    const snap = await getDocs(
+      query(
+        collection(db, 'users', uid, 'lectures', lecId, 'transcriptChunks'),
+        where('ownerId', '==', uid),
+        limit(200)
+      )
+    );
+    const segmentsByIndex: Record<string, TranscriptSegment[]> = {};
+    const indices: number[] = [];
+    for (const d of snap.docs) {
+      if (!d.id.startsWith(CHECKPOINT_DOC_PREFIX)) continue;
+      const data = d.data() as { chunkIndex?: number; segments?: TranscriptSegment[] };
+      const idx = Number(data.chunkIndex);
+      if (!Number.isInteger(idx) || idx < 0 || idx > 199) continue;
+      if (!Array.isArray(data.segments)) continue;
+      segmentsByIndex[String(idx)] = data.segments
+        .filter((s) => s && typeof s.text === 'string')
+        .map((s) => ({
+          start: Number.isFinite(Number(s.start)) ? Math.max(0, Number(s.start)) : 0,
+          end: Number.isFinite(Number(s.end)) ? Math.max(0, Number(s.end)) : 0,
+          text: String(s.text || ''),
+          ...(s.low ? { low: true } : {}),
+        }));
+      indices.push(idx);
+    }
+    indices.sort((a, b) => a - b);
+    return { segmentsByIndex, completedIndices: indices };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
 export async function loadCloudTranscriptChunks(
   uid: string,
   lectureId: string
@@ -919,6 +1033,7 @@ export async function loadCloudTranscriptChunks(
       )
     );
     const chunks = snap.docs
+      .filter((d) => !d.id.startsWith(CHECKPOINT_DOC_PREFIX))
       .map((d) => {
         const data = d.data() as { chunkIndex?: number; segments?: AnalyzedSegment[] };
         return {

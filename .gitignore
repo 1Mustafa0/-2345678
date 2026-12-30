@@ -2,9 +2,16 @@ node_modules/
 build/
 dist/
 data/
+data/backups/
+backups/
 coverage/
 .DS_Store
 *.log
+*.zip
+*.tar.gz
+*.bak
 .media_secret
+مفتاح/
 .env*
 !.env.example
+

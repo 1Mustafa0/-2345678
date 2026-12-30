@@ -41,9 +41,11 @@ import {
   deleteSharedLectureFromCloud,
   getCloudLectureDetail,
   getCloudLectureDriveMeta,
+  loadCloudCheckpointChunks,
   loadCloudImportantOverrides,
   loadCloudSlideNotes,
   loadCloudSlideOverrides,
+  saveCloudCheckpointChunk,
   saveCloudImportantOverrides,
   saveCloudLecture,
   saveCloudLectureDriveAudio,
@@ -260,6 +262,8 @@ export function LectureViewer({
   const driveAutoUploadAttemptedRef = useRef<string | null>(null);
   const driveAutoDownloadAttemptedRef = useRef<string | null>(null);
   const driveObjectUrlRef = useRef<string | null>(null);
+  const backedUpChunksRef = useRef<Set<string>>(new Set());
+  const chunkBackupInFlightRef = useRef(false);
 
   const [localSlidesUrl, setLocalSlidesUrl] = useState<string | null>(null);
   const [driveSlidesSyncState, setDriveSlidesSyncState] = useState<'idle' | 'uploading' | 'downloading'>('idle');
@@ -934,6 +938,71 @@ export function LectureViewer({
     const id = window.setInterval(() => setLiveNowMs(Date.now()), 1000);
     return () => window.clearInterval(id);
   }, [lecture?.status, lecture?.summariesStatus]);
+
+  // Continuously back up completed raw transcription chunks to Firestore so progress survives
+  // server restarts, quota exhaustion, or container resets (auto-cleaned on final save).
+  useEffect(() => {
+    if (!user?.uid || !lecture || isCloudOnly) return;
+    if (lecture.status !== 'processing' && lecture.status !== 'failed') return;
+    const reportedDone = lecture.chunksDone ?? lecture.partialChunks?.length ?? 0;
+    if (reportedDone <= 0) return;
+    if (chunkBackupInFlightRef.current) return;
+
+    let cancelled = false;
+    chunkBackupInFlightRef.current = true;
+    (async () => {
+      try {
+        const authHdr = await getIdTokenHeader();
+        const res = await fetch(`/api/lectures/${encodeURIComponent(lecture.id)}/chunks-cache`, {
+          headers: authHdr,
+        });
+        if (!res.ok || cancelled) return;
+        const data = (await res.json()) as {
+          chunkCount?: number;
+          segmentsByIndex?: Record<string, { start: number; end: number; text: string; low?: boolean }[]>;
+          completedIndices?: number[];
+        };
+        const indices = Array.isArray(data.completedIndices) ? data.completedIndices : [];
+        const stub = {
+          id: lecture.id,
+          title: lecture.title || 'محاضرة',
+          course: lecture.course,
+          status: lecture.status,
+          slidesSourceType: lecture.slidesSourceType,
+          sectionMode: lecture.sectionMode,
+          slideCount: lecture.slideCount,
+          hasAudio: Boolean(lecture.hasAudio),
+          hasSlides: Boolean(lecture.hasSlides),
+        };
+        for (const idx of indices) {
+          if (cancelled) break;
+          const key = `${lecture.id}:${idx}`;
+          if (backedUpChunksRef.current.has(key)) continue;
+          const segs = data.segmentsByIndex?.[String(idx)];
+          if (!Array.isArray(segs)) continue;
+          const ok = await saveCloudCheckpointChunk(user.uid, lecture.id, idx, segs, stub).catch(
+            () => false
+          );
+          if (ok) backedUpChunksRef.current.add(key);
+        }
+      } catch {
+        // Silent background backup; will retry on next status poll.
+      } finally {
+        chunkBackupInFlightRef.current = false;
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    user?.uid,
+    lecture?.id,
+    lecture?.status,
+    lecture?.chunksDone,
+    lecture?.partialChunks?.length,
+    isCloudOnly,
+  ]);
 
   // Cache server slides.pdf OR auto-pack PPTX rendered slide images into a PDF in local IndexedDB
   // automatically right after extraction finishes so slides survive server restarts without Drive.
@@ -2614,10 +2683,19 @@ export function LectureViewer({
     setRetryError('');
     try {
       const authHdr = await getIdTokenHeader();
+      let checkpointChunks:
+        | { segmentsByIndex: Record<string, { start: number; end: number; text: string; low?: boolean }[]> }
+        | undefined;
+      if (user?.uid) {
+        const ckpt = await loadCloudCheckpointChunks(user.uid, lectureId).catch(() => null);
+        if (ckpt && ckpt.completedIndices.length > 0) {
+          checkpointChunks = { segmentsByIndex: ckpt.segmentsByIndex };
+        }
+      }
       const res = await fetch(`/api/lectures/${encodeURIComponent(lectureId)}/retry`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...authHdr },
-        body: JSON.stringify({}),
+        body: JSON.stringify(checkpointChunks ? { checkpointChunks } : {}),
       });
       const body = (await res.json().catch(() => ({}))) as { error?: string };
       if (!res.ok) {
@@ -3586,11 +3664,23 @@ export function LectureViewer({
                           <span dir="ltr" className="font-num">
                             {formatTime(rateLimitRemSec)}
                           </span>
+                          {typeof lecture.rateLimitWaitUntil === 'number' &&
+                            lecture.rateLimitWaitUntil > liveNowMs && (
+                              <span className="font-medium opacity-90">
+                                {' '}
+                                (حوالي{' '}
+                                {new Date(lecture.rateLimitWaitUntil).toLocaleTimeString('ar-EG', {
+                                  hour: '2-digit',
+                                  minute: '2-digit',
+                                })}
+                                )
+                              </span>
+                            )}
                         </>
                       ) : null}
                     </p>
                     <p className="mt-0.5 text-[11px] opacity-90">
-                      لو في موديل احتياطي متاح بيحوّل عليه فوراً. كل المقاطع اللي خلصت محفوظة وتقدر تقراها تحت دلوقتي.
+                      لو في موديل احتياطي متاح بيحوّل عليه فوراً، ولما الوقت يخلص هيكمل تلقائياً من غير أي تدخل. كل المقاطع اللي خلصت محفوظة وتقدر تقراها تحت دلوقتي.
                     </p>
                   </div>
                 </div>
@@ -3616,6 +3706,12 @@ export function LectureViewer({
               <p className="mt-2 text-xs leading-relaxed text-slate-500 dark:text-slate-400">
                 أول ما التفريغ يخلص هيظهرلك فوراً والملخصات هتكمل في الخلفية من غير ما تستناها.
               </p>
+              <div className="mt-2.5 flex items-start gap-2 rounded-xl border border-indigo-200/80 bg-indigo-50/70 px-3 py-2 text-[11px] font-medium leading-relaxed text-indigo-900 dark:border-indigo-900/70 dark:bg-indigo-950/40 dark:text-indigo-200">
+                <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-indigo-600 dark:text-indigo-400" />
+                <span>
+                  <strong>متقفلش الصفحة أثناء التفريغ</strong> عشان كل مقطع يخلص يتحفظ في السحابة أول بأول. لو قفلتها، المقاطع الجديدة هتفضل على السيرفر بس لحد ما تفتح الصفحة تاني.
+                </span>
+              </div>
             </div>
 
             {partialChunks.length > 0 && (
@@ -3701,6 +3797,22 @@ export function LectureViewer({
                     ? 'ملفاتك لسه محفوظة على السيرفر — تقدر تعيد المحاولة فوراً بدون رفع من جديد.'
                     : 'المعالجة وقفت قبل حفظ الملفات — راجع صيغة وحجم الملف وحاول ترفعه من الصفحة الرئيسية.'}
                 </p>
+
+                {typeof lecture.rateLimitWaitUntil === 'number' &&
+                  lecture.rateLimitWaitUntil > liveNowMs && (
+                    <p className="rounded-lg border border-amber-300/80 bg-amber-50 px-3 py-2 text-xs font-semibold text-amber-900 dark:border-amber-800 dark:bg-amber-950/50 dark:text-amber-200">
+                      وقت الرجوع المتوقع لحد الاستخدام:{' '}
+                      <span dir="ltr" className="font-num">
+                        {new Date(lecture.rateLimitWaitUntil).toLocaleString('ar-EG', {
+                          hour: '2-digit',
+                          minute: '2-digit',
+                          day: 'numeric',
+                          month: 'short',
+                        })}
+                      </span>{' '}
+                      — أول ما يرجع اضغط «إعادة المحاولة بدون رفع تاني» وهيكمل من أول مقطع ناقص.
+                    </p>
+                  )}
 
                 {retryError && (
                   <p className="rounded-lg bg-white/70 px-3 py-1.5 text-xs font-semibold text-rose-700 dark:bg-slate-900/60 dark:text-rose-300">

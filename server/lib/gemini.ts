@@ -58,7 +58,41 @@ const SUMMARY_CONCURRENCY = 2;
 
 let rateLimitUntilMs = 0;
 let globalRateLimitBackoffUntilMs = 0;
+const recent429Timestamps: number[] = [];
+const RATE_LIMIT_WINDOW_MS = 5 * 60_000;
 const modelCooldownUntilMs = new Map<string, number>();
+
+function recordRateLimitHit(): number {
+  const now = Date.now();
+  recent429Timestamps.push(now);
+  while (recent429Timestamps.length > 0 && now - recent429Timestamps[0] > RATE_LIMIT_WINDOW_MS) {
+    recent429Timestamps.shift();
+  }
+  return recent429Timestamps.length;
+}
+
+function getRecent429Count(): number {
+  const now = Date.now();
+  while (recent429Timestamps.length > 0 && now - recent429Timestamps[0] > RATE_LIMIT_WINDOW_MS) {
+    recent429Timestamps.shift();
+  }
+  return recent429Timestamps.length;
+}
+
+/**
+ * Gemini free-tier daily quotas reset at midnight Pacific time (~08:00 UTC in winter / 07:00 UTC in DST).
+ * Compute the next upcoming 08:00 UTC boundary for a realistic user-facing return time.
+ */
+export function nextQuotaResetMs(): number {
+  const now = new Date();
+  const next = new Date(
+    Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), 8, 0, 0, 0)
+  );
+  if (next.getTime() <= now.getTime() + 60_000) {
+    next.setUTCDate(next.getUTCDate() + 1);
+  }
+  return next.getTime();
+}
 
 function markModelCooldown(model: string, durationMs: number): void {
   const until = Date.now() + Math.max(2000, durationMs);
@@ -134,6 +168,7 @@ export function triggerRateLimitBackoff(durationMs = 90_000): void {
 export function resetRateLimitBackoffForTest(): void {
   rateLimitUntilMs = 0;
   globalRateLimitBackoffUntilMs = 0;
+  recent429Timestamps.length = 0;
 }
 
 function fastThinkingLevel(model = GEMINI_MODEL): 'minimal' | 'low' {
@@ -354,6 +389,7 @@ async function withRetry<T>(
         if (isRateLimit) collector.rateLimits429 += 1;
       }
       if (isDailyQuotaExhausted) {
+        recordRateLimitHit();
         // Put the exhausted model on a long cooldown so subsequent chunks skip it immediately.
         markModelCooldown(activeModel, 30 * 60_000);
         const hasFallbackHealthy = activePool.some(
@@ -361,12 +397,19 @@ async function withRetry<T>(
         );
         if (hasFallbackHealthy && i < tries - 1) {
           if (collector) collector.retries += 1;
+          triggerRateLimitBackoff(60_000);
           modelIdx = (modelIdx + 1) % activePool.length;
           console.warn(
             `[retry] daily quota exhausted on ${activeModel}; switching immediately to fallback model`
           );
           continue;
         }
+        // All models exhausted daily quota: report exact upcoming daily reset timestamp.
+        const resetAt = nextQuotaResetMs();
+        const resetWaitSec = Math.max(60, Math.ceil((resetAt - Date.now()) / 1000));
+        await Promise.resolve(
+          onRateLimitWait?.({ waitSec: resetWaitSec, untilMs: resetAt, model: activeModel })
+        ).catch(() => {});
         break;
       }
       const isNonRetryable =
@@ -392,6 +435,10 @@ async function withRetry<T>(
           : Math.min(20000, Math.round(2500 * Math.pow(1.5, i)));
         const delayMs = (suggested ?? fallbackWait) + Math.floor(Math.random() * 350);
         if (isRateLimit) {
+          const hits = recordRateLimitHit();
+          // Escalate global backoff when 429s repeat so concurrency steps down cleanly.
+          const backoffMs = Math.min(180_000, 30_000 * Math.pow(2, Math.max(0, Math.min(hits - 1, 3))));
+          triggerRateLimitBackoff(backoffMs);
           // Keep the rate-limited model cooled down long enough that the next chunk stays on the fallback.
           markModelCooldown(activeModel, Math.max(delayMs, 30_000));
           const nextHealthy = activePool.some(
@@ -399,16 +446,15 @@ async function withRetry<T>(
           );
           if (nextHealthy) {
             // Switch immediately to the healthy fallback model with zero sleep.
-            triggerRateLimitBackoff(20_000);
             console.warn(
-              `[retry] 429 on ${activeModel}; switching immediately to fallback model`
+              `[retry] 429 (#${hits} in 5m) on ${activeModel}; switching immediately to fallback model (backoff ${Math.round(backoffMs / 1000)}s)`
             );
             continue;
           }
-          // Every model in the pool is cooling down: wait only until the earliest one recovers.
+          // Every model in the pool is cooling down: wait until the earliest one recovers (cap 90s per step).
           pushRateLimitCooldown(delayMs);
           const earliestUntil = getEarliestCooldownUntil();
-          const waitMs = Math.max(1500, Math.min(earliestUntil - Date.now(), 45_000));
+          const waitMs = Math.max(1500, Math.min(earliestUntil - Date.now(), 90_000));
           const waitSec = Math.ceil(waitMs / 1000);
           await Promise.resolve(
             onRateLimitWait?.({ waitSec, untilMs: Date.now() + waitMs, model: activeModel })
@@ -445,7 +491,13 @@ export async function mapWithConcurrency<T, R>(
   let firstError: unknown = null;
   let hasError = false;
 
-  const getEffectiveLimit = () => (isGlobalRateLimited() ? 1 : Math.max(1, limit));
+  const getEffectiveLimit = () => {
+    const base = Math.max(1, limit);
+    const hits = getRecent429Count();
+    if (isGlobalRateLimited() || hits >= 2) return 1;
+    if (hits === 1) return Math.min(base, 2);
+    return base;
+  };
 
   return new Promise<R[]>((resolve, reject) => {
     const onAbort = () => {
