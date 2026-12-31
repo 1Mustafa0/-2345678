@@ -1,10 +1,72 @@
 @import "tailwindcss";
 @custom-variant dark (&:where(.dark, .dark *));
 
+@theme {
+  --color-slate-50: #F6F7F8;
+  --color-slate-100: #ECEDEF;
+  --color-slate-200: #DDDFE3;
+  --color-slate-300: #C4C8CE;
+  --color-slate-400: #9AA0A8;
+  --color-slate-500: #737982;
+  --color-slate-600: #55585F;
+  --color-slate-700: #34363B;
+  --color-slate-800: #2C2D31;
+  --color-slate-900: #232427;
+  --color-slate-950: #17181B;
+
+  --color-indigo-50: #EEF2FF;
+  --color-indigo-100: #DCE4FF;
+  --color-indigo-200: #BAC9FF;
+  --color-indigo-300: #8EA8FF;
+  --color-indigo-400: #8EA8FF;
+  --color-indigo-500: #6F89EB;
+  --color-indigo-600: #4F6BD8;
+  --color-indigo-700: #4058BC;
+  --color-indigo-800: #314596;
+  --color-indigo-900: #263673;
+  --color-indigo-950: #1C2440;
+
+  --color-amber-50: #FDF8EC;
+  --color-amber-100: #FAEECC;
+  --color-amber-200: #F4DC96;
+  --color-amber-300: #EECB6B;
+  --color-amber-400: #E9B949;
+  --color-amber-500: #DDA42C;
+  --color-amber-600: #BA8219;
+  --color-amber-700: #916213;
+  --color-amber-800: #6F4B12;
+  --color-amber-900: #553A12;
+  --color-amber-950: #2E2514;
+
+  --color-emerald-50: #EEFBF3;
+  --color-emerald-100: #D5F5E2;
+  --color-emerald-200: #AEEBC7;
+  --color-emerald-300: #85DFAA;
+  --color-emerald-400: #5FD08F;
+  --color-emerald-500: #3FB974;
+  --color-emerald-600: #2A965B;
+  --color-emerald-700: #217548;
+  --color-emerald-800: #1D5C3B;
+  --color-emerald-900: #194A31;
+  --color-emerald-950: #152B1F;
+
+  --color-rose-50: #FFF2F2;
+  --color-rose-100: #FFE0E0;
+  --color-rose-200: #FFC2C2;
+  --color-rose-300: #FF9494;
+  --color-rose-400: #FF6B6B;
+  --color-rose-500: #EC5151;
+  --color-rose-600: #CC3939;
+  --color-rose-700: #A52A2A;
+  --color-rose-800: #842323;
+  --color-rose-900: #6B1F1F;
+  --color-rose-950: #331B1C;
+}
+
 @layer base {
   html {
     scroll-behavior: smooth;
-    font-family: 'Cairo', 'Segoe UI', Tahoma, sans-serif;
+    font-family: 'IBM Plex Sans Arabic', 'Segoe UI', Tahoma, sans-serif;
     color-scheme: light;
     -webkit-tap-highlight-color: transparent;
   }

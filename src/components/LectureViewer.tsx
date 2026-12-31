@@ -3186,12 +3186,12 @@ export function LectureViewer({
     return (
       <div className="space-y-4">
         {!standaloneHeader && (
-          <div className="flex items-center justify-between gap-2 border-b border-slate-200/80 pb-2.5 dark:border-[#26324d]">
+          <div className="flex items-center justify-between gap-2 border-b border-slate-200/80 pb-2.5 dark:border-slate-700">
             <h2
               dir="auto"
-              className="text-base font-bold text-slate-900 sm:text-[18px] dark:text-[#eef2ff]"
+              className="text-base font-bold text-slate-900 sm:text-[18px] dark:text-slate-100"
             >
-              <span className="font-num ml-1.5 text-[#4f46e5] dark:text-[#818cf8]">
+              <span className="font-num ml-1.5 text-indigo-600 dark:text-indigo-400">
                 {String(group.slideNumber).padStart(2, '0')}.
               </span>
               {sum.title || `ملخص ${unitLabel} ${group.slideNumber}`}
@@ -3201,7 +3201,7 @@ export function LectureViewer({
                 type="button"
                 dir="ltr"
                 onClick={() => seekTo(group.firstTime!)}
-                className="font-num shrink-0 cursor-pointer rounded-[10px] border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs font-medium text-indigo-700 transition hover:bg-slate-100 dark:border-[#33415f] dark:bg-[#172038] dark:text-[#c7d2fe] dark:hover:bg-[#1f2b49]"
+                className="font-num shrink-0 cursor-pointer rounded-[10px] border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs font-medium text-indigo-700 transition hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:hover:bg-slate-700"
               >
                 ▶ {formatTime(group.firstTime)}
               </button>
@@ -3213,15 +3213,15 @@ export function LectureViewer({
         {sum.takeaway && (
           <div
             dir="auto"
-            className="flex items-start gap-2.5 rounded-[14px] border border-indigo-200/80 bg-indigo-50/70 px-3.5 py-2.5 text-[0.9rem] font-semibold leading-relaxed text-indigo-950 dark:border-[#33415f] dark:bg-[#172038] dark:text-[#eef2ff]"
+            className="flex items-start gap-2.5 rounded-xl border border-indigo-200/80 bg-indigo-50/70 px-3.5 py-2.5 text-[0.9rem] font-semibold leading-relaxed text-indigo-950 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
           >
-            <Lightbulb className="mt-0.5 h-4 w-4 shrink-0 text-[#4f46e5] dark:text-[#818cf8]" />
+            <Lightbulb className="mt-0.5 h-4 w-4 shrink-0 text-indigo-600 dark:text-indigo-400" />
             <span>{sum.takeaway}</span>
           </div>
         )}
 
         {/* Clean scannable bullet points */}
-        <ul className="space-y-2 text-[0.93rem] leading-[1.75] text-slate-700 dark:text-[#c7d2fe]">
+        <ul className="space-y-2 text-[0.93rem] leading-[1.75] text-slate-700 dark:text-slate-100">
           {sum.bullets.map((bullet, bi) => {
             const isExam = /مهم للامتحان|امتحان|ركز/.test(bullet);
             return (
@@ -3230,8 +3230,8 @@ export function LectureViewer({
                 dir="auto"
                 className={
                   isExam
-                    ? 'rounded-[12px] border border-amber-300 bg-amber-50/90 px-3.5 py-2.5 text-start font-semibold text-amber-950 dark:border-[#6b5417] dark:bg-[#241d0c] dark:text-[#fde68a]'
-                    : 'relative ps-4 text-start before:absolute before:top-3 before:start-0 before:h-1.5 before:w-1.5 before:rounded-full before:bg-slate-400 dark:before:bg-[#8b97b3]'
+                    ? 'rounded-[12px] border border-amber-300 bg-amber-50/90 px-3.5 py-2.5 text-start font-semibold text-amber-950 dark:border-amber-800 dark:bg-amber-950 dark:text-amber-200'
+                    : 'relative ps-4 text-start before:absolute before:top-3 before:start-0 before:h-1.5 before:w-1.5 before:rounded-full before:bg-slate-400 dark:before:bg-slate-400'
                 }
               >
                 {bullet}
@@ -3275,7 +3275,7 @@ export function LectureViewer({
           <ArrowRight className="h-4 w-4" />
           كل المحاضرات
         </button>
-        <div className="rounded-2xl border border-rose-200 bg-rose-50 p-6 text-sm font-semibold text-rose-700 dark:border-rose-900 dark:bg-rose-950/40 dark:text-rose-300">
+        <div className="rounded-xl border border-rose-200 bg-rose-50 p-6 text-sm font-semibold text-rose-700 dark:border-rose-900 dark:bg-rose-950/40 dark:text-rose-300">
           المحاضرة مش موجودة أو اتمسحت.
         </div>
       </div>
@@ -3293,7 +3293,7 @@ export function LectureViewer({
           <ArrowRight className="h-4 w-4" />
           كل المحاضرات
         </button>
-        <div className="flex items-center gap-3 rounded-2xl border border-amber-200 bg-amber-50 p-6 text-sm font-semibold text-amber-800 dark:border-amber-900/70 dark:bg-amber-950/30 dark:text-amber-300">
+        <div className="flex items-center gap-3 rounded-xl border border-amber-200 bg-amber-50 p-6 text-sm font-semibold text-amber-800 dark:border-amber-900/70 dark:bg-amber-950/30 dark:text-amber-300">
           <Loader2 className="h-4 w-4 shrink-0 animate-spin" />
           <span>جاري إعادة الاتصال بالسيرفر لعرض المحاضرة…</span>
         </div>
@@ -3309,20 +3309,20 @@ export function LectureViewer({
 
   return (
     <>
-    <div className="min-h-screen bg-slate-50 text-slate-900 dark:bg-[#0b1120] dark:text-[#eef2ff] print:bg-white print:text-black">
+    <div className="min-h-screen bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100 print:bg-white print:text-black">
     <div
       className={`mx-auto px-4 py-4 sm:px-6 sm:py-6 print:hidden ${
         hasSlides ? 'max-w-[1160px]' : 'max-w-[880px]'
       } ${hasAudioFile ? 'pb-32 sm:pb-36' : 'pb-16'}`}
     >
       {/* Clean compact header matching مهم المادة */}
-      <header className="mb-3 flex items-center justify-between gap-3 border-b border-slate-200/80 pb-3 dark:border-[#26324d]">
-        <div className="flex min-w-0 flex-1 items-center gap-2.5">
+      <header className="mb-3 flex items-start justify-between gap-2.5 border-b border-slate-200/80 pb-3 dark:border-slate-700">
+        <div className="flex min-w-0 flex-1 items-start gap-2.5">
           <button
             type="button"
             onClick={onBack}
             aria-label="العودة لكل المحاضرات"
-            className="inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center rounded-[10px] border border-slate-300 bg-white text-slate-700 transition hover:bg-slate-100 dark:border-[#33415f] dark:bg-[#172038] dark:text-[#c7d2fe] dark:hover:bg-[#1f2b49] print:hidden"
+            className="inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center rounded-[10px] border border-slate-300 bg-white text-slate-700 transition hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:hover:bg-slate-700 print:hidden"
           >
             <ArrowRight className="h-[18px] w-[18px]" />
           </button>
@@ -3431,10 +3431,10 @@ export function LectureViewer({
               </button>
             </div>
           ) : (
-            <div className="flex min-w-0 items-center gap-1.5">
+            <div className="flex min-w-0 flex-1 items-start gap-1.5 pt-0.5">
               <h1
                 dir="auto"
-                className="truncate text-[20px] font-bold leading-tight text-slate-900 sm:text-[24px] dark:text-[#eef2ff]"
+                className="line-clamp-2 min-w-0 flex-1 break-words text-[17px] font-bold leading-snug text-slate-900 sm:text-[22px] dark:text-slate-100"
               >
                 {lecture?.title || 'جاري التحميل…'}
               </h1>
@@ -3447,7 +3447,7 @@ export function LectureViewer({
                     setTitleDraft(lecture.title);
                     setEditingTitle(true);
                   }}
-                  className="inline-flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-lg text-slate-400 transition hover:bg-indigo-50 hover:text-indigo-600 dark:hover:bg-indigo-950/50 dark:hover:text-indigo-400 print:hidden"
+                  className="inline-flex h-10 w-10 shrink-0 cursor-pointer items-center justify-center rounded-lg text-slate-400 transition hover:bg-indigo-50 hover:text-indigo-600 dark:hover:bg-indigo-950/50 dark:hover:text-indigo-400 print:hidden"
                 >
                   <Pencil className="h-3.5 w-3.5" />
                 </button>
@@ -3604,7 +3604,7 @@ export function LectureViewer({
       )}
 
       {!lecture && (
-        <div className="flex items-center justify-center gap-2 rounded-2xl border border-slate-200 bg-white p-10 text-sm text-slate-500 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-400">
+        <div className="flex items-center justify-center gap-2 rounded-xl border border-slate-200 bg-white p-10 text-sm text-slate-500 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-400">
           <Loader2 className="h-5 w-5 animate-spin text-indigo-600 dark:text-indigo-400" />
           جاري فتح المحاضرة…
         </div>
@@ -3623,7 +3623,7 @@ export function LectureViewer({
         const partialChunks = lecture.partialChunks || [];
         return (
           <div className="space-y-4">
-            <div className="rounded-2xl border border-slate-200 bg-white p-5 sm:p-6 dark:border-slate-800 dark:bg-slate-900">
+            <div className="rounded-xl border border-slate-200 bg-white p-5 sm:p-6 dark:border-slate-800 dark:bg-slate-900">
               <div className="mb-3 flex items-center gap-2 text-base font-bold text-slate-900 dark:text-slate-100">
                 <Loader2
                   className={`h-5 w-5 shrink-0 animate-spin ${
@@ -3715,7 +3715,7 @@ export function LectureViewer({
             </div>
 
             {partialChunks.length > 0 && (
-              <div className="rounded-2xl border border-slate-200 bg-white p-4 sm:p-5 dark:border-slate-800 dark:bg-slate-900">
+              <div className="rounded-xl border border-slate-200 bg-white p-4 sm:p-5 dark:border-slate-800 dark:bg-slate-900">
                 <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2 text-sm font-bold text-slate-900 dark:text-slate-100">
                     <FileText className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
@@ -3787,7 +3787,7 @@ export function LectureViewer({
 
       {lecture?.status === 'failed' && (
         <div className="space-y-4">
-          <div className="rounded-2xl border border-rose-200 bg-rose-50 p-5 sm:p-6 dark:border-rose-900 dark:bg-rose-950/40">
+          <div className="rounded-xl border border-rose-200 bg-rose-50 p-5 sm:p-6 dark:border-rose-900 dark:bg-rose-950/40">
             <div className="flex items-start gap-2.5 text-sm font-bold text-rose-800 dark:text-rose-200">
               <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-rose-600 dark:text-rose-400" />
               <div className="min-w-0 flex-1 space-y-2">
@@ -3849,7 +3849,7 @@ export function LectureViewer({
           </div>
 
           {lecture.partialChunks && lecture.partialChunks.length > 0 && (
-            <div className="rounded-2xl border border-slate-200 bg-white p-4 sm:p-5 dark:border-slate-800 dark:bg-slate-900">
+            <div className="rounded-xl border border-slate-200 bg-white p-4 sm:p-5 dark:border-slate-800 dark:bg-slate-900">
               <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2 text-sm font-bold text-slate-900 dark:text-slate-100">
                   <FileText className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
@@ -4266,7 +4266,7 @@ export function LectureViewer({
                       setDriveReconnectBusy(false);
                     }
                   }}
-                  className="inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-lg bg-amber-600 px-3.5 py-2 text-xs font-bold text-white transition hover:bg-amber-700 disabled:opacity-50"
+                  className="inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-lg bg-amber-600 px-3.5 py-2 text-xs font-bold text-slate-950 transition hover:bg-amber-500 disabled:opacity-50"
                 >
                   {driveReconnectBusy || driveSyncState === 'uploading' || driveSlidesSyncState === 'uploading' ? (
                     <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -4294,7 +4294,7 @@ export function LectureViewer({
                   setPdfRetryKey((k) => k + 1);
                   fetchLecture();
                 }}
-                className="cursor-pointer rounded-lg bg-amber-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-amber-700"
+                className="cursor-pointer rounded-lg bg-amber-600 px-3 py-1.5 text-xs font-bold text-slate-950 hover:bg-amber-500"
               >
                 إعادة محاولة التحميل
               </button>
@@ -4382,7 +4382,7 @@ export function LectureViewer({
                       type="button"
                       disabled={driveSlidesSyncState !== 'idle'}
                       onClick={() => attachSlidesInputRef.current?.click()}
-                      className="inline-flex min-h-[38px] cursor-pointer items-center gap-1.5 rounded-lg bg-amber-600 px-3.5 py-1.5 text-xs font-bold text-white transition hover:bg-amber-700 disabled:opacity-50"
+                      className="inline-flex min-h-[38px] cursor-pointer items-center gap-1.5 rounded-lg bg-amber-600 px-3.5 py-1.5 text-xs font-bold text-slate-950 transition hover:bg-amber-500 disabled:opacity-50"
                     >
                       <UploadCloud className="h-3.5 w-3.5" />
                       إرفاق ملف السلايدات (PDF)
@@ -4436,7 +4436,7 @@ export function LectureViewer({
                   type="button"
                   disabled={attachingAudio}
                   onClick={() => attachInputRef.current?.click()}
-                  className="inline-flex min-h-[38px] shrink-0 cursor-pointer items-center gap-1.5 rounded-lg bg-amber-600 px-3 py-1.5 text-xs font-bold text-white transition hover:bg-amber-700 disabled:opacity-50"
+                  className="inline-flex min-h-[38px] shrink-0 cursor-pointer items-center gap-1.5 rounded-lg bg-amber-600 px-3 py-1.5 text-xs font-bold text-slate-950 transition hover:bg-amber-500 disabled:opacity-50"
                 >
                   {attachingAudio ? (
                     <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -4466,15 +4466,15 @@ export function LectureViewer({
             </div>
           )}
 
-          {/* Sticky Study Toolbar: strictly 4 items with ZERO horizontal scroll on mobile; full single row on md+ */}
+          {/* Sticky Study Toolbar: single calm row — المهم & المراجعة visible on mobile too, rest in أدوات */}
           <div
             ref={exportMenuRef}
-            className="sticky top-0 z-30 -mx-4 mb-3 border-b border-slate-200/90 bg-slate-50/95 px-2.5 py-2 backdrop-blur-md sm:mx-0 sm:top-2 sm:rounded-[14px] sm:border sm:border-slate-200 sm:bg-white/95 sm:px-3 dark:border-[#26324d] dark:bg-[#0b1120]/95 dark:sm:bg-[#121a2e]/95 print:hidden"
+            className="sticky top-0 z-30 -mx-4 mb-3 border-b border-slate-200/90 bg-slate-50/95 px-2 py-2 backdrop-blur-md sm:mx-0 sm:top-2 sm:rounded-xl sm:border sm:border-slate-200 sm:bg-white/95 sm:px-3 dark:border-slate-700 dark:bg-slate-950/95 dark:sm:bg-slate-900/95 print:hidden"
           >
-            <div className="flex flex-nowrap items-center justify-between gap-1.5 md:justify-start md:overflow-x-auto md:no-scrollbar">
+            <div className="flex flex-nowrap items-center justify-between gap-1.5 md:justify-start md:gap-2">
               {/* 1. View switcher (ALL viewports) */}
               {hasAudio ? (
-                <div className="inline-flex shrink-0 rounded-[10px] border border-slate-200 bg-slate-100 p-0.5 text-[11px] font-bold sm:text-xs dark:border-[#33415f] dark:bg-[#172038]">
+                <div className="inline-flex shrink-0 rounded-[10px] border border-slate-200 bg-slate-100 p-0.5 text-[11px] font-bold sm:text-xs dark:border-slate-700 dark:bg-slate-800">
                   {(
                     [
                       { id: 'both', label: 'الكل' },
@@ -4486,10 +4486,10 @@ export function LectureViewer({
                       key={m.id}
                       type="button"
                       onClick={() => setViewMode(m.id)}
-                      className={`min-h-[36px] shrink-0 cursor-pointer whitespace-nowrap rounded-[8px] px-2 py-1 transition sm:px-2.5 ${
+                      className={`min-h-[40px] shrink-0 cursor-pointer whitespace-nowrap rounded-[8px] px-2 py-1 transition sm:min-h-[38px] sm:px-3 ${
                         viewMode === m.id
-                          ? 'bg-[#4f46e5] text-white'
-                          : 'text-slate-600 hover:text-slate-900 dark:text-[#c7d2fe] dark:hover:text-[#eef2ff]'
+                          ? 'bg-indigo-600 text-white dark:bg-indigo-400 dark:text-slate-950'
+                          : 'text-slate-600 hover:text-slate-900 dark:text-slate-200 dark:hover:text-slate-50'
                       }`}
                     >
                       {m.label}
@@ -4497,12 +4497,70 @@ export function LectureViewer({
                   ))}
                 </div>
               ) : (
-                <span className="shrink-0 whitespace-nowrap rounded-[10px] border border-slate-200 bg-slate-100 px-2.5 py-2 text-[11px] font-bold text-slate-700 sm:text-xs dark:border-[#33415f] dark:bg-[#172038] dark:text-[#c7d2fe]">
+                <span className="shrink-0 whitespace-nowrap rounded-[10px] border border-slate-200 bg-slate-100 px-2.5 py-2 text-[11px] font-bold text-slate-700 sm:text-xs dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100">
                   ملخص
                 </span>
               )}
 
-              {/* Desktop-only: Single merged Mark Important / Highlight button (shown inside Tools on mobile) */}
+              {/* 2. Important Points chip (ALL viewports — explicitly required on mobile) */}
+              <button
+                type="button"
+                aria-expanded={activeTopPanel === 'points'}
+                onClick={() => {
+                  setActiveTopPanel((cur) => (cur === 'points' ? null : 'points'));
+                  setMobileToolsOpen(false);
+                }}
+                className={`inline-flex min-h-[44px] shrink-0 cursor-pointer items-center justify-center gap-1 whitespace-nowrap rounded-[10px] border px-2 text-[11px] font-bold transition md:min-h-[40px] md:gap-1.5 md:px-3 md:text-xs ${
+                  activeTopPanel === 'points'
+                    ? 'border-amber-500 bg-amber-500 text-slate-950 dark:border-amber-400 dark:bg-amber-400 dark:text-slate-950'
+                    : importantItems.length > 0
+                    ? 'border-amber-300 bg-amber-50/90 text-amber-900 hover:bg-amber-100/80 dark:border-amber-700/80 dark:bg-amber-950/60 dark:text-amber-300 dark:hover:bg-amber-950'
+                    : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:hover:bg-slate-700'
+                }`}
+              >
+                <Star
+                  className={`h-3.5 w-3.5 shrink-0 ${
+                    activeTopPanel === 'points'
+                      ? 'fill-slate-950 text-slate-950'
+                      : importantItems.length > 0
+                      ? 'fill-amber-400 text-amber-500 dark:fill-amber-400 dark:text-amber-400'
+                      : 'text-slate-400'
+                  }`}
+                />
+                <span>المهم</span>
+                {importantItems.length > 0 && (
+                  <span className="font-num text-[10px] opacity-85 md:text-xs">
+                    <span className="md:hidden">{importantItems.length}</span>
+                    <span className="hidden md:inline">({importantItems.length})</span>
+                  </span>
+                )}
+              </button>
+
+              {/* 3. Study Kit / Review chip (ALL viewports — explicitly required on mobile) */}
+              <button
+                type="button"
+                aria-expanded={activeTopPanel === 'studykit'}
+                onClick={() => {
+                  setActiveTopPanel((cur) => (cur === 'studykit' ? null : 'studykit'));
+                  setMobileToolsOpen(false);
+                }}
+                className={`inline-flex min-h-[44px] shrink-0 cursor-pointer items-center justify-center gap-1 whitespace-nowrap rounded-[10px] border px-2 text-[11px] font-bold transition md:min-h-[40px] md:gap-1.5 md:px-3 md:text-xs ${
+                  activeTopPanel === 'studykit'
+                    ? 'border-indigo-600 bg-indigo-600 text-white dark:border-indigo-400 dark:bg-indigo-400 dark:text-slate-950'
+                    : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:hover:bg-slate-700'
+                }`}
+              >
+                <Sparkles className="h-3.5 w-3.5 shrink-0" />
+                <span>المراجعة</span>
+                {studyKit &&
+                  (studyKit.quiz.length > 0 || studyKit.flashcards.length > 0) && (
+                    <span className="font-num hidden opacity-80 md:inline">
+                      ({studyKit.quiz.length + studyKit.flashcards.length})
+                    </span>
+                  )}
+              </button>
+
+              {/* Desktop-only: Single merged Mark Important / Highlight button (inside Tools on mobile) */}
               {segments.length > 0 && (
                 <button
                   type="button"
@@ -4513,10 +4571,10 @@ export function LectureViewer({
                     }
                     setMarkImportantMode((v) => !v);
                   }}
-                  className={`hidden min-h-[38px] shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-[10px] border px-2.5 text-xs font-bold transition md:inline-flex ${
+                  className={`hidden min-h-[40px] shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-[10px] border px-3 text-xs font-bold transition md:inline-flex ${
                     markImportantMode
-                      ? 'border-amber-500 bg-amber-500 text-white hover:bg-amber-600 dark:border-[#fbbf24] dark:bg-[#d97706]'
-                      : 'border-slate-300 bg-white text-indigo-700 hover:border-amber-400 hover:bg-amber-50/70 hover:text-amber-900 dark:border-[#33415f] dark:bg-[#172038] dark:text-[#c7d2fe] dark:hover:border-[#6b5417] dark:hover:bg-[#241d0c] dark:hover:text-[#fbbf24]'
+                      ? 'border-amber-500 bg-amber-500 text-slate-950 hover:bg-amber-400 dark:border-amber-400 dark:bg-amber-400 dark:text-slate-950'
+                      : 'border-slate-200 bg-white text-slate-700 hover:border-amber-400 hover:bg-amber-50/70 hover:text-amber-900 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:hover:border-amber-700 dark:hover:bg-amber-950/60 dark:hover:text-amber-300'
                   }`}
                 >
                   <Highlighter className="h-3.5 w-3.5 shrink-0" />
@@ -4524,79 +4582,7 @@ export function LectureViewer({
                 </button>
               )}
 
-              {/* 2. Important Points chip (Desktop only; inside Tools grid on mobile) */}
-              <button
-                type="button"
-                aria-expanded={activeTopPanel === 'points'}
-                onClick={() =>
-                  setActiveTopPanel((cur) => (cur === 'points' ? null : 'points'))
-                }
-                className={`hidden min-h-[38px] shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-[10px] border px-2.5 text-xs font-bold transition md:inline-flex ${
-                  activeTopPanel === 'points'
-                    ? 'border-amber-500 bg-amber-500 text-white dark:border-[#fbbf24] dark:bg-[#d97706]'
-                    : importantItems.length > 0
-                    ? 'border-amber-300 bg-amber-50/90 text-amber-900 hover:bg-amber-100/80 dark:border-[#6b5417] dark:bg-[#241d0c] dark:text-[#fbbf24] dark:hover:bg-[#2f250f]'
-                    : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-100 dark:border-[#33415f] dark:bg-[#172038] dark:text-[#c7d2fe] dark:hover:bg-[#1f2b49]'
-                } ${importantItems.length === 0 ? 'md:hidden' : ''}`}
-              >
-                <Star
-                  className={`h-3.5 w-3.5 shrink-0 ${
-                    activeTopPanel === 'points'
-                      ? 'fill-white text-white'
-                      : importantItems.length > 0
-                      ? 'fill-amber-400 text-amber-500'
-                      : 'text-slate-400'
-                  }`}
-                />
-                <span>المهم</span>
-                {importantItems.length > 0 && (
-                  <span className="font-num opacity-85">({importantItems.length})</span>
-                )}
-              </button>
-
-              {/* Desktop-only: Overview & TOC chip */}
-              {(overview || slideSummaries.length > 0) && (
-                <button
-                  type="button"
-                  aria-expanded={activeTopPanel === 'overview'}
-                  onClick={() =>
-                    setActiveTopPanel((cur) => (cur === 'overview' ? null : 'overview'))
-                  }
-                  className={`hidden min-h-[38px] shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-[10px] border px-2.5 text-xs font-bold transition md:inline-flex ${
-                    activeTopPanel === 'overview'
-                      ? 'border-[#4f46e5] bg-[#4f46e5] text-white'
-                      : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-100 dark:border-[#33415f] dark:bg-[#172038] dark:text-[#c7d2fe] dark:hover:bg-[#1f2b49]'
-                  }`}
-                >
-                  <BookOpenText className="h-3.5 w-3.5 shrink-0" />
-                  نظرة عامة
-                </button>
-              )}
-
-              {/* 3. Study Kit / Review chip (Desktop only; inside Tools grid on mobile) */}
-              <button
-                type="button"
-                aria-expanded={activeTopPanel === 'studykit'}
-                onClick={() =>
-                  setActiveTopPanel((cur) => (cur === 'studykit' ? null : 'studykit'))
-                }
-                className={`hidden min-h-[38px] shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-[10px] border px-2.5 text-xs font-bold transition md:inline-flex ${
-                  activeTopPanel === 'studykit'
-                    ? 'border-[#4f46e5] bg-[#4f46e5] text-white'
-                    : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-100 dark:border-[#33415f] dark:bg-[#172038] dark:text-[#c7d2fe] dark:hover:bg-[#1f2b49]'
-                }`}
-              >
-                <Sparkles className="h-3.5 w-3.5 shrink-0" />
-                <span>المراجعة</span>
-                {studyKit &&
-                  (studyKit.quiz.length > 0 || studyKit.flashcards.length > 0) && (
-                    <span className="font-num opacity-80">
-                      ({studyKit.quiz.length + studyKit.flashcards.length})
-                    </span>
-                  )}
-              </button>
-
-              {/* Ask the Lecture chip (ALL viewports — primary mobile action) */}
+              {/* Desktop-only: Ask the Lecture chip (inside Tools on mobile) */}
               {(segments.length > 0 || slideSummaries.length > 0) && (
                 <button
                   type="button"
@@ -4605,10 +4591,10 @@ export function LectureViewer({
                     setActiveTopPanel((cur) => (cur === 'ask' ? null : 'ask'));
                     setMobileToolsOpen(false);
                   }}
-                  className={`inline-flex min-h-[40px] shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-[10px] border px-3 text-xs font-bold transition md:min-h-[38px] md:px-2.5 ${
+                  className={`hidden min-h-[40px] shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-[10px] border px-3 text-xs font-bold transition md:inline-flex ${
                     activeTopPanel === 'ask'
-                      ? 'border-[#4f46e5] bg-[#4f46e5] text-white'
-                      : 'border-indigo-300 bg-indigo-50/90 text-indigo-800 hover:bg-indigo-100 dark:border-[#4f46e5]/60 dark:bg-[#1a2544] dark:text-indigo-200 dark:hover:bg-[#233158]'
+                      ? 'border-indigo-600 bg-indigo-600 text-white dark:border-indigo-400 dark:bg-indigo-400 dark:text-slate-950'
+                      : 'border-indigo-300 bg-indigo-50/80 text-indigo-700 hover:bg-indigo-100 dark:border-indigo-500/60 dark:bg-indigo-950/40 dark:text-indigo-300 dark:hover:bg-indigo-950/70'
                   }`}
                 >
                   <MessageSquareText className="h-3.5 w-3.5 shrink-0" />
@@ -4616,65 +4602,7 @@ export function LectureViewer({
                 </button>
               )}
 
-              {/* Desktop-only: Quality Audit chip */}
-              {lecture.result.quality && (
-                <button
-                  type="button"
-                  aria-expanded={activeTopPanel === 'quality'}
-                  onClick={() =>
-                    setActiveTopPanel((cur) => (cur === 'quality' ? null : 'quality'))
-                  }
-                  className={`hidden min-h-[38px] shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-[10px] border px-2.5 text-xs font-bold transition md:inline-flex ${
-                    activeTopPanel === 'quality'
-                      ? 'border-[#4f46e5] bg-[#4f46e5] text-white'
-                      : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-100 dark:border-[#33415f] dark:bg-[#172038] dark:text-[#c7d2fe] dark:hover:bg-[#1f2b49]'
-                  }`}
-                >
-                  <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
-                  الجودة{' '}
-                  <span dir="ltr" className="font-num">
-                    {lecture.result.quality.score}
-                  </span>
-                </button>
-              )}
-
-              {/* Desktop-only: Generate Summaries CTA (when missing) */}
-              {slideSummaries.length === 0 && (
-                <button
-                  type="button"
-                  disabled={generatingSummaries}
-                  onClick={handleGenerateSummaries}
-                  className="hidden min-h-[38px] shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-[10px] bg-[#4f46e5] px-3 text-xs font-bold text-white hover:bg-indigo-700 disabled:opacity-50 md:inline-flex"
-                >
-                  {generatingSummaries ? (
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                  ) : (
-                    <ListChecks className="h-3.5 w-3.5" />
-                  )}
-                  {generatingSummaries ? 'جاري التلخيص…' : 'ولّد ملخص'}
-                </button>
-              )}
-
-              {/* Desktop-only: Search toggle */}
-              <button
-                type="button"
-                aria-expanded={searchBarOpen}
-                onClick={() => {
-                  setSearchBarOpen((v) => !v);
-                  setExportMenuOpen(false);
-                  setMobileToolsOpen(false);
-                }}
-                className={`hidden min-h-[38px] shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-[10px] border px-2.5 text-xs font-bold transition md:inline-flex ${
-                  searchBarOpen || normalizedQuery
-                    ? 'border-[#4f46e5] bg-indigo-50 text-indigo-700 dark:border-[#818cf8] dark:bg-[#172038] dark:text-[#c7d2fe]'
-                    : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-100 dark:border-[#33415f] dark:bg-[#172038] dark:text-[#c7d2fe] dark:hover:bg-[#1f2b49]'
-                }`}
-              >
-                <Search className="h-3.5 w-3.5 shrink-0" />
-                بحث
-              </button>
-
-              {/* 4. Unified Tools toggle (ALL viewports) */}
+              {/* 4. Unified Tools toggle (ALL viewports — holds search, overview, quality, export, share, font/layout/sync) */}
               <button
                 type="button"
                 aria-expanded={mobileToolsOpen}
@@ -4683,15 +4611,19 @@ export function LectureViewer({
                   setExportMenuOpen(false);
                   setSearchBarOpen(false);
                 }}
-                className={`inline-flex min-h-[40px] shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-[10px] border px-3 text-xs font-bold transition md:mr-auto md:min-h-[38px] md:px-2.5 ${
+                className={`inline-flex min-h-[44px] shrink-0 cursor-pointer items-center justify-center gap-1 whitespace-nowrap rounded-[10px] border px-2 text-[11px] font-bold transition md:mr-auto md:min-h-[40px] md:gap-1.5 md:px-3 md:text-xs ${
                   mobileToolsOpen ||
                   editAlignment ||
                   realigning ||
                   fixingTerms ||
                   markImportantMode ||
+                  searchBarOpen ||
+                  normalizedQuery ||
+                  activeTopPanel === 'overview' ||
+                  activeTopPanel === 'quality' ||
                   driveSlidesSyncState !== 'idle'
-                    ? 'border-indigo-400 bg-indigo-50 text-indigo-800 dark:border-[#4f46e5] dark:bg-[#172038] dark:text-[#c7d2fe]'
-                    : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-100 dark:border-[#33415f] dark:bg-[#172038] dark:text-[#c7d2fe] dark:hover:bg-[#1f2b49]'
+                    ? 'border-indigo-400 bg-indigo-50 text-indigo-800 dark:border-indigo-500 dark:bg-indigo-950/50 dark:text-indigo-200'
+                    : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:hover:bg-slate-700'
                 }`}
               >
                 {realigning || fixingTerms || driveSlidesSyncState !== 'idle' ? (
@@ -4700,44 +4632,12 @@ export function LectureViewer({
                   <SlidersHorizontal className="h-3.5 w-3.5 shrink-0" />
                 )}
                 <span>أدوات</span>
-                {importantItems.length > 0 && !mobileToolsOpen && (
-                  <span className="h-2 w-2 rounded-full bg-amber-500 md:hidden" />
-                )}
-              </button>
-
-              {/* Desktop-only: Export toggle */}
-              <button
-                type="button"
-                aria-expanded={exportMenuOpen}
-                onClick={() => {
-                  setExportMenuOpen((v) => !v);
-                  setMobileToolsOpen(false);
-                  setSearchBarOpen(false);
-                }}
-                className={`hidden min-h-[38px] shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-[10px] border px-2.5 text-xs font-bold transition md:inline-flex ${
-                  exportMenuOpen
-                    ? 'border-indigo-400 bg-indigo-50 text-indigo-700 dark:border-[#4f46e5] dark:bg-[#172038] dark:text-[#c7d2fe]'
-                    : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-100 dark:border-[#33415f] dark:bg-[#172038] dark:text-[#c7d2fe] dark:hover:bg-[#1f2b49]'
-                }`}
-              >
-                <Download className="h-3.5 w-3.5 shrink-0" />
-                تصدير
-              </button>
-
-              {/* Desktop-only: Share primary button */}
-              <button
-                type="button"
-                onClick={handleShareSummary}
-                className="hidden min-h-[38px] shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-[10px] bg-[#4f46e5] px-3 text-xs font-bold text-white transition hover:bg-indigo-700 md:inline-flex"
-              >
-                <Share2 className="h-3.5 w-3.5 shrink-0" />
-                مشاركة
               </button>
             </div>
 
             {/* Inline expandable Search panel (unclipped on all screens) */}
             {searchBarOpen && (
-              <div className="mt-2 flex items-center gap-1.5 border-t border-slate-200/80 pt-2 dark:border-[#26324d]">
+              <div className="mt-2 flex items-center gap-1.5 border-t border-slate-200/80 pt-2 dark:border-slate-700">
                 <div className="relative min-w-0 flex-1">
                   <Search className="pointer-events-none absolute top-1/2 right-3 h-4 w-4 -translate-y-1/2 text-slate-400" />
                   <input
@@ -4756,7 +4656,7 @@ export function LectureViewer({
                       }
                     }}
                     placeholder="ابحث في كلام المحاضرة أو السلايدات..."
-                    className="min-h-[40px] w-full rounded-[10px] border border-slate-300 bg-white pr-9 pl-8 text-sm text-slate-900 placeholder:text-right placeholder:text-slate-400 focus:border-[#4f46e5] focus:outline-none dark:border-[#33415f] dark:bg-[#172038] dark:text-[#eef2ff] dark:placeholder:text-[#8b97b3]"
+                    className="min-h-[40px] w-full rounded-[10px] border border-slate-300 bg-white pr-9 pl-8 text-sm text-slate-900 placeholder:text-right placeholder:text-slate-400 focus:border-indigo-600 focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:placeholder:text-slate-400"
                   />
                   {searchQuery && (
                     <button
@@ -4770,7 +4670,7 @@ export function LectureViewer({
                   )}
                 </div>
                 {normalizedQuery && (
-                  <div className="flex shrink-0 items-center gap-0.5 rounded-[10px] border border-slate-200 bg-slate-100 px-2 py-1.5 text-xs font-bold text-slate-700 dark:border-[#33415f] dark:bg-[#172038] dark:text-[#c7d2fe]">
+                  <div className="flex shrink-0 items-center gap-0.5 rounded-[10px] border border-slate-200 bg-slate-100 px-2 py-1.5 text-xs font-bold text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100">
                     <span className="font-num px-1">
                       {searchMatches.length ? `${Math.min(searchCursor + 1, searchMatches.length)}/${searchMatches.length}` : '0'}
                     </span>
@@ -4800,7 +4700,7 @@ export function LectureViewer({
             {/* Expandable Export drawer (unclipped on all screens) */}
             {exportMenuOpen && (
               <div
-                className="mt-2 flex flex-wrap items-center gap-2 border-t border-slate-200/80 pt-2 dark:border-[#26324d]"
+                className="mt-2 flex flex-wrap items-center gap-2 border-t border-slate-200/80 pt-2 dark:border-slate-700"
               >
                 <button
                   type="button"
@@ -4808,7 +4708,7 @@ export function LectureViewer({
                     handleCopyFormatted();
                     setExportMenuOpen(false);
                   }}
-                  className="inline-flex min-h-[38px] cursor-pointer items-center gap-1.5 rounded-[10px] border border-slate-300 bg-white px-3 text-xs font-bold text-slate-700 hover:bg-slate-100 dark:border-[#33415f] dark:bg-[#172038] dark:text-[#c7d2fe] dark:hover:bg-[#1f2b49]"
+                  className="inline-flex min-h-[38px] cursor-pointer items-center gap-1.5 rounded-[10px] border border-slate-300 bg-white px-3 text-xs font-bold text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:hover:bg-slate-700"
                 >
                   {copied ? (
                     <Check className="h-3.5 w-3.5 text-emerald-500" />
@@ -4824,7 +4724,7 @@ export function LectureViewer({
                       handleCopyTranscriptBySlide();
                       setExportMenuOpen(false);
                     }}
-                    className="inline-flex min-h-[38px] cursor-pointer items-center gap-1.5 rounded-[10px] border border-slate-300 bg-white px-3 text-xs font-bold text-slate-700 hover:bg-slate-100 dark:border-[#33415f] dark:bg-[#172038] dark:text-[#c7d2fe] dark:hover:bg-[#1f2b49]"
+                    className="inline-flex min-h-[38px] cursor-pointer items-center gap-1.5 rounded-[10px] border border-slate-300 bg-white px-3 text-xs font-bold text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:hover:bg-slate-700"
                   >
                     {copiedTranscript ? (
                       <Check className="h-3.5 w-3.5 text-emerald-500" />
@@ -4840,7 +4740,7 @@ export function LectureViewer({
                     downloadLectureMarkdown(lecture);
                     setExportMenuOpen(false);
                   }}
-                  className="inline-flex min-h-[38px] cursor-pointer items-center gap-1.5 rounded-[10px] border border-slate-300 bg-white px-3 text-xs font-bold text-slate-700 hover:bg-slate-100 dark:border-[#33415f] dark:bg-[#172038] dark:text-[#c7d2fe] dark:hover:bg-[#1f2b49]"
+                  className="inline-flex min-h-[38px] cursor-pointer items-center gap-1.5 rounded-[10px] border border-slate-300 bg-white px-3 text-xs font-bold text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:hover:bg-slate-700"
                 >
                   <Download className="h-3.5 w-3.5" />
                   تحميل Markdown
@@ -4851,7 +4751,7 @@ export function LectureViewer({
                     setExportMenuOpen(false);
                     handleExportPdfBooklet();
                   }}
-                  className="inline-flex min-h-[38px] cursor-pointer items-center gap-1.5 rounded-[10px] bg-[#4f46e5] px-3 text-xs font-bold text-white hover:bg-indigo-700"
+                  className="inline-flex min-h-[38px] cursor-pointer items-center gap-1.5 rounded-[10px] bg-indigo-600 px-3 text-xs font-bold text-white hover:bg-indigo-700"
                 >
                   <Printer className="h-3.5 w-3.5" />
                   ملزمة PDF
@@ -4861,89 +4761,27 @@ export function LectureViewer({
 
             {/* Unified collapsible Tools drawer (contains ALL hidden mobile actions + filters, layout, font size, alignment, terms & Drive slide sync) */}
             {mobileToolsOpen && (
-              <div className="mt-2 space-y-2.5 border-t border-slate-200/80 pt-2.5 dark:border-[#26324d]">
-                {/* Mobile-only controls organized as a clean 2-column grid */}
-                <div className="grid grid-cols-2 gap-2 border-b border-slate-100 pb-3 text-xs md:hidden dark:border-[#26324d]">
-                  <button
-                    type="button"
-                    aria-expanded={activeTopPanel === 'points'}
-                    onClick={() => {
-                      setActiveTopPanel((cur) => (cur === 'points' ? null : 'points'));
-                      setMobileToolsOpen(false);
-                    }}
-                    className={`inline-flex min-h-[42px] cursor-pointer items-center justify-center gap-1.5 rounded-[10px] border px-2.5 font-bold transition ${
-                      activeTopPanel === 'points'
-                        ? 'border-amber-500 bg-amber-500 text-white'
-                        : importantItems.length > 0
-                        ? 'border-amber-300 bg-amber-50/90 text-amber-900 dark:border-[#6b5417] dark:bg-[#241d0c] dark:text-[#fbbf24]'
-                        : 'border-slate-300 bg-white text-slate-700 dark:border-[#33415f] dark:bg-[#172038] dark:text-[#c7d2fe]'
-                    }`}
-                  >
-                    <Star
-                      className={`h-3.5 w-3.5 shrink-0 ${
-                        activeTopPanel === 'points'
-                          ? 'fill-white text-white'
-                          : importantItems.length > 0
-                          ? 'fill-amber-400 text-amber-500'
-                          : 'text-slate-400'
+              <div className="mt-2 space-y-2.5 border-t border-slate-200/80 pt-2.5 dark:border-slate-700">
+                {/* All overflow actions cleanly organized inside أدوات drawer */}
+                <div className="grid grid-cols-2 gap-2 border-b border-slate-100 pb-3 text-xs sm:grid-cols-3 md:flex md:flex-wrap md:items-center dark:border-slate-700">
+                  {(segments.length > 0 || slideSummaries.length > 0) && (
+                    <button
+                      type="button"
+                      aria-expanded={activeTopPanel === 'ask'}
+                      onClick={() => {
+                        setActiveTopPanel((cur) => (cur === 'ask' ? null : 'ask'));
+                        setMobileToolsOpen(false);
+                      }}
+                      className={`inline-flex min-h-[44px] cursor-pointer items-center justify-center gap-1.5 rounded-[10px] border px-3 font-bold transition md:hidden ${
+                        activeTopPanel === 'ask'
+                          ? 'border-indigo-600 bg-indigo-600 text-white'
+                          : 'border-indigo-300 bg-indigo-50/90 text-indigo-800 dark:border-indigo-500/60 dark:bg-indigo-950/40 dark:text-indigo-200'
                       }`}
-                    />
-                    <span>المهم</span>
-                    {importantItems.length > 0 && (
-                      <span className="font-num opacity-85">({importantItems.length})</span>
-                    )}
-                  </button>
-
-                  <button
-                    type="button"
-                    aria-expanded={activeTopPanel === 'studykit'}
-                    onClick={() => {
-                      setActiveTopPanel((cur) => (cur === 'studykit' ? null : 'studykit'));
-                      setMobileToolsOpen(false);
-                    }}
-                    className={`inline-flex min-h-[42px] cursor-pointer items-center justify-center gap-1.5 rounded-[10px] border px-2.5 font-bold transition ${
-                      activeTopPanel === 'studykit'
-                        ? 'border-[#4f46e5] bg-[#4f46e5] text-white'
-                        : 'border-slate-300 bg-white text-slate-700 dark:border-[#33415f] dark:bg-[#172038] dark:text-[#c7d2fe]'
-                    }`}
-                  >
-                    <Sparkles className="h-3.5 w-3.5 shrink-0" />
-                    <span>المراجعة</span>
-                    {studyKit &&
-                      (studyKit.quiz.length > 0 || studyKit.flashcards.length > 0) && (
-                        <span className="font-num opacity-80">
-                          ({studyKit.quiz.length + studyKit.flashcards.length})
-                        </span>
-                      )}
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setMobileToolsOpen(false);
-                      setSearchBarOpen(true);
-                    }}
-                    className={`inline-flex min-h-[42px] cursor-pointer items-center justify-center gap-1.5 rounded-[10px] border px-2.5 font-bold ${
-                      normalizedQuery
-                        ? 'border-[#4f46e5] bg-indigo-50 text-indigo-700 dark:border-[#818cf8] dark:bg-[#172038] dark:text-[#c7d2fe]'
-                        : 'border-slate-300 bg-white text-slate-700 dark:border-[#33415f] dark:bg-[#172038] dark:text-[#c7d2fe]'
-                    }`}
-                  >
-                    <Search className="h-3.5 w-3.5 shrink-0" />
-                    بحث في المحاضرة
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setMobileToolsOpen(false);
-                      handleShareSummary();
-                    }}
-                    className="inline-flex min-h-[42px] cursor-pointer items-center justify-center gap-1.5 rounded-[10px] bg-[#4f46e5] px-2.5 font-bold text-white"
-                  >
-                    <Share2 className="h-3.5 w-3.5 shrink-0" />
-                    مشاركة
-                  </button>
+                    >
+                      <MessageSquareText className="h-3.5 w-3.5 shrink-0" />
+                      اسأل
+                    </button>
+                  )}
 
                   {segments.length > 0 && (
                     <button
@@ -4956,16 +4794,32 @@ export function LectureViewer({
                         setMarkImportantMode((v) => !v);
                         setMobileToolsOpen(false);
                       }}
-                      className={`inline-flex min-h-[42px] cursor-pointer items-center justify-center gap-1.5 rounded-[10px] border px-2.5 font-bold transition ${
+                      className={`inline-flex min-h-[44px] cursor-pointer items-center justify-center gap-1.5 rounded-[10px] border px-3 font-bold transition md:hidden ${
                         markImportantMode
-                          ? 'border-amber-500 bg-amber-500 text-white'
-                          : 'border-slate-300 bg-white text-indigo-700 dark:border-[#33415f] dark:bg-[#172038] dark:text-[#c7d2fe]'
+                          ? 'border-amber-500 bg-amber-500 text-slate-950'
+                          : 'border-slate-300 bg-white text-indigo-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100'
                       }`}
                     >
                       <Highlighter className="h-3.5 w-3.5 shrink-0" />
                       {markImportantMode ? 'إنهاء التحديد' : 'تحديد المهم'}
                     </button>
                   )}
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMobileToolsOpen(false);
+                      setSearchBarOpen(true);
+                    }}
+                    className={`inline-flex min-h-[44px] cursor-pointer items-center justify-center gap-1.5 rounded-[10px] border px-3 font-bold md:min-h-[40px] ${
+                      normalizedQuery
+                        ? 'border-indigo-600 bg-indigo-50 text-indigo-700 dark:border-indigo-400 dark:bg-slate-800 dark:text-slate-100'
+                        : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:hover:bg-slate-700'
+                    }`}
+                  >
+                    <Search className="h-3.5 w-3.5 shrink-0" />
+                    بحث في المحاضرة
+                  </button>
 
                   {(overview || slideSummaries.length > 0) && (
                     <button
@@ -4975,10 +4829,10 @@ export function LectureViewer({
                         setActiveTopPanel((cur) => (cur === 'overview' ? null : 'overview'));
                         setMobileToolsOpen(false);
                       }}
-                      className={`inline-flex min-h-[42px] cursor-pointer items-center justify-center gap-1.5 rounded-[10px] border px-2.5 font-bold ${
+                      className={`inline-flex min-h-[44px] cursor-pointer items-center justify-center gap-1.5 rounded-[10px] border px-3 font-bold md:min-h-[40px] ${
                         activeTopPanel === 'overview'
-                          ? 'border-[#4f46e5] bg-[#4f46e5] text-white'
-                          : 'border-slate-300 bg-white text-slate-700 dark:border-[#33415f] dark:bg-[#172038] dark:text-[#c7d2fe]'
+                          ? 'border-indigo-600 bg-indigo-600 text-white'
+                          : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:hover:bg-slate-700'
                       }`}
                     >
                       <BookOpenText className="h-3.5 w-3.5 shrink-0" />
@@ -4994,10 +4848,10 @@ export function LectureViewer({
                         setActiveTopPanel((cur) => (cur === 'quality' ? null : 'quality'));
                         setMobileToolsOpen(false);
                       }}
-                      className={`inline-flex min-h-[42px] cursor-pointer items-center justify-center gap-1.5 rounded-[10px] border px-2.5 font-bold ${
+                      className={`inline-flex min-h-[44px] cursor-pointer items-center justify-center gap-1.5 rounded-[10px] border px-3 font-bold md:min-h-[40px] ${
                         activeTopPanel === 'quality'
-                          ? 'border-[#4f46e5] bg-[#4f46e5] text-white'
-                          : 'border-slate-300 bg-white text-slate-700 dark:border-[#33415f] dark:bg-[#172038] dark:text-[#c7d2fe]'
+                          ? 'border-indigo-600 bg-indigo-600 text-white'
+                          : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:hover:bg-slate-700'
                       }`}
                     >
                       <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
@@ -5013,7 +4867,7 @@ export function LectureViewer({
                         setMobileToolsOpen(false);
                         handleGenerateSummaries();
                       }}
-                      className="inline-flex min-h-[42px] cursor-pointer items-center justify-center gap-1.5 rounded-[10px] bg-[#4f46e5] px-2.5 font-bold text-white disabled:opacity-50"
+                      className="inline-flex min-h-[44px] cursor-pointer items-center justify-center gap-1.5 rounded-[10px] bg-indigo-600 px-3 font-bold text-white disabled:opacity-50 md:min-h-[40px]"
                     >
                       {generatingSummaries ? (
                         <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -5023,17 +4877,29 @@ export function LectureViewer({
                       {generatingSummaries ? 'جاري التلخيص…' : 'ولّد ملخص'}
                     </button>
                   )}
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMobileToolsOpen(false);
+                      handleShareSummary();
+                    }}
+                    className="col-span-2 inline-flex min-h-[44px] cursor-pointer items-center justify-center gap-1.5 rounded-[10px] bg-indigo-600 px-3 font-bold text-white hover:bg-indigo-700 sm:col-span-1 md:min-h-[40px] dark:bg-indigo-400 dark:text-slate-950"
+                  >
+                    <Share2 className="h-3.5 w-3.5 shrink-0" />
+                    مشاركة
+                  </button>
                 </div>
 
-                {/* Mobile-only Export buttons right inside Tools */}
-                <div className="flex flex-wrap items-center gap-1.5 border-b border-slate-100 pb-2.5 text-xs md:hidden dark:border-[#26324d]">
+                {/* Export actions inside أدوات drawer (all viewports) */}
+                <div className="flex flex-wrap items-center gap-1.5 border-b border-slate-100 pb-2.5 text-xs dark:border-slate-700">
                   <button
                     type="button"
                     onClick={() => {
                       handleCopyFormatted();
                       setMobileToolsOpen(false);
                     }}
-                    className="inline-flex min-h-[38px] cursor-pointer items-center gap-1.5 rounded-[10px] border border-slate-300 bg-white px-3 font-bold text-slate-700 dark:border-[#33415f] dark:bg-[#172038] dark:text-[#c7d2fe]"
+                    className="inline-flex min-h-[40px] cursor-pointer items-center gap-1.5 rounded-[10px] border border-slate-200 bg-white px-3 font-bold text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:hover:bg-slate-700"
                   >
                     {copied ? <Check className="h-3.5 w-3.5 text-emerald-500" /> : <Copy className="h-3.5 w-3.5" />}
                     {copied ? 'تم نسخ الملخص' : 'نسخ الملخص'}
@@ -5045,7 +4911,7 @@ export function LectureViewer({
                         handleCopyTranscriptBySlide();
                         setMobileToolsOpen(false);
                       }}
-                      className="inline-flex min-h-[38px] cursor-pointer items-center gap-1.5 rounded-[10px] border border-slate-300 bg-white px-3 font-bold text-slate-700 dark:border-[#33415f] dark:bg-[#172038] dark:text-[#c7d2fe]"
+                      className="inline-flex min-h-[40px] cursor-pointer items-center gap-1.5 rounded-[10px] border border-slate-200 bg-white px-3 font-bold text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:hover:bg-slate-700"
                     >
                       {copiedTranscript ? (
                         <Check className="h-3.5 w-3.5 text-emerald-500" />
@@ -5061,7 +4927,7 @@ export function LectureViewer({
                       downloadLectureMarkdown(lecture);
                       setMobileToolsOpen(false);
                     }}
-                    className="inline-flex min-h-[38px] cursor-pointer items-center gap-1.5 rounded-[10px] border border-slate-300 bg-white px-3 font-bold text-slate-700 dark:border-[#33415f] dark:bg-[#172038] dark:text-[#c7d2fe]"
+                    className="inline-flex min-h-[40px] cursor-pointer items-center gap-1.5 rounded-[10px] border border-slate-200 bg-white px-3 font-bold text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:hover:bg-slate-700"
                   >
                     <Download className="h-3.5 w-3.5" />
                     تحميل Markdown
@@ -5072,7 +4938,7 @@ export function LectureViewer({
                       setMobileToolsOpen(false);
                       handleExportPdfBooklet();
                     }}
-                    className="inline-flex min-h-[38px] cursor-pointer items-center gap-1.5 rounded-[10px] border border-indigo-300 bg-indigo-50 px-3 font-bold text-indigo-700 dark:border-[#33415f] dark:bg-[#172038] dark:text-[#c7d2fe]"
+                    className="inline-flex min-h-[40px] cursor-pointer items-center gap-1.5 rounded-[10px] border border-indigo-300 bg-indigo-50 px-3 font-bold text-indigo-700 hover:bg-indigo-100 dark:border-indigo-500/60 dark:bg-indigo-950/40 dark:text-indigo-200"
                   >
                     <Printer className="h-3.5 w-3.5" />
                     ملزمة PDF
@@ -5087,8 +4953,8 @@ export function LectureViewer({
                       aria-pressed={onlyImp}
                       className={`inline-flex min-h-[38px] cursor-pointer items-center gap-1.5 rounded-[10px] border px-3 font-bold transition ${
                         onlyImp
-                          ? 'border-amber-400 bg-amber-50 text-amber-800 dark:border-[#6b5417] dark:bg-[#241d0c] dark:text-[#fbbf24]'
-                          : 'border-slate-300 bg-white text-slate-700 dark:border-[#33415f] dark:bg-[#172038] dark:text-[#c7d2fe]'
+                          ? 'border-amber-400 bg-amber-50 text-amber-800 dark:border-amber-800 dark:bg-amber-950 dark:text-amber-400'
+                          : 'border-slate-300 bg-white text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100'
                       }`}
                     >
                       <Star className={`h-3.5 w-3.5 ${onlyImp ? 'fill-amber-500 text-amber-500' : 'text-slate-400'}`} />
@@ -5100,11 +4966,11 @@ export function LectureViewer({
                       aria-pressed={onlyExtra}
                       className={`inline-flex min-h-[38px] cursor-pointer items-center gap-1.5 rounded-[10px] border px-3 font-bold transition ${
                         onlyExtra
-                          ? 'border-[#4f46e5] bg-indigo-50 text-indigo-800 dark:border-[#818cf8] dark:bg-[#172038] dark:text-[#c7d2fe]'
-                          : 'border-slate-300 bg-white text-slate-700 dark:border-[#33415f] dark:bg-[#172038] dark:text-[#c7d2fe]'
+                          ? 'border-indigo-600 bg-indigo-50 text-indigo-800 dark:border-indigo-400 dark:bg-slate-800 dark:text-slate-100'
+                          : 'border-slate-300 bg-white text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100'
                       }`}
                     >
-                      <Lightbulb className={`h-3.5 w-3.5 ${onlyExtra ? 'text-indigo-500 dark:text-[#818cf8]' : 'text-slate-400'}`} />
+                      <Lightbulb className={`h-3.5 w-3.5 ${onlyExtra ? 'text-indigo-500 dark:text-indigo-400' : 'text-slate-400'}`} />
                       الشرح الزيادة
                     </button>
                     <button
@@ -5114,7 +4980,7 @@ export function LectureViewer({
                       className={`inline-flex min-h-[38px] cursor-pointer items-center gap-1.5 rounded-[10px] border px-3 font-bold transition ${
                         hideSide
                           ? 'border-slate-500 bg-slate-200 text-slate-900 dark:border-slate-500 dark:bg-slate-700 dark:text-white'
-                          : 'border-slate-300 bg-white text-slate-700 dark:border-[#33415f] dark:bg-[#172038] dark:text-[#c7d2fe]'
+                          : 'border-slate-300 bg-white text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100'
                       }`}
                     >
                       اخفي الجانبي
@@ -5125,8 +4991,8 @@ export function LectureViewer({
                       aria-pressed={follow}
                       className={`inline-flex min-h-[38px] cursor-pointer items-center gap-1.5 rounded-[10px] border px-3 font-bold transition ${
                         follow
-                          ? 'border-[#4f46e5] bg-[#4f46e5] text-white'
-                          : 'border-slate-300 bg-white text-slate-700 dark:border-[#33415f] dark:bg-[#172038] dark:text-[#c7d2fe]'
+                          ? 'border-indigo-600 bg-indigo-600 text-white'
+                          : 'border-slate-300 bg-white text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100'
                       }`}
                     >
                       تابع الصوت
@@ -5136,14 +5002,14 @@ export function LectureViewer({
 
                 <div className="flex flex-wrap items-center gap-2">
                   {hasSlides && (
-                    <div className="inline-flex rounded-[10px] border border-slate-200 bg-slate-100 p-0.5 text-xs font-bold dark:border-[#33415f] dark:bg-[#172038]">
+                    <div className="inline-flex rounded-[10px] border border-slate-200 bg-slate-100 p-0.5 text-xs font-bold dark:border-slate-700 dark:bg-slate-800">
                       <button
                         type="button"
                         onClick={() => setLayoutMode('stage')}
                         className={`inline-flex min-h-[36px] cursor-pointer items-center gap-1.5 rounded-[8px] px-2.5 ${
                           layoutMode === 'stage'
-                            ? 'bg-[#4f46e5] text-white'
-                            : 'text-slate-600 dark:text-[#c7d2fe]'
+                            ? 'bg-indigo-600 text-white'
+                            : 'text-slate-600 dark:text-slate-100'
                         }`}
                       >
                         <PanelLeft className="h-3.5 w-3.5" />
@@ -5154,8 +5020,8 @@ export function LectureViewer({
                         onClick={() => setLayoutMode('cards')}
                         className={`inline-flex min-h-[36px] cursor-pointer items-center gap-1.5 rounded-[8px] px-2.5 ${
                           layoutMode === 'cards'
-                            ? 'bg-[#4f46e5] text-white'
-                            : 'text-slate-600 dark:text-[#c7d2fe]'
+                            ? 'bg-indigo-600 text-white'
+                            : 'text-slate-600 dark:text-slate-100'
                         }`}
                       >
                         <LayoutGrid className="h-3.5 w-3.5" />
@@ -5164,12 +5030,12 @@ export function LectureViewer({
                     </div>
                   )}
 
-                  <div className="inline-flex h-9 items-center divide-x divide-x-reverse divide-slate-200 overflow-hidden rounded-[10px] border border-slate-300 bg-white dark:divide-[#33415f] dark:border-[#33415f] dark:bg-[#172038]">
+                  <div className="inline-flex h-9 items-center divide-x divide-x-reverse divide-slate-200 overflow-hidden rounded-[10px] border border-slate-300 bg-white dark:divide-slate-700 dark:border-slate-700 dark:bg-slate-800">
                     <button
                       type="button"
                       onClick={() => setFontSize((s) => Math.max(0.88, Number((s - 0.1).toFixed(2))))}
                       aria-label="تصغير الخط"
-                      className="h-full cursor-pointer px-3 text-xs font-bold text-slate-700 hover:bg-slate-100 dark:text-[#c7d2fe] dark:hover:bg-[#1f2b49]"
+                      className="h-full cursor-pointer px-3 text-xs font-bold text-slate-700 hover:bg-slate-100 dark:text-slate-100 dark:hover:bg-slate-700"
                     >
                       أ-
                     </button>
@@ -5177,7 +5043,7 @@ export function LectureViewer({
                       type="button"
                       onClick={() => setFontSize((s) => Math.min(1.65, Number((s + 0.1).toFixed(2))))}
                       aria-label="تكبير الخط"
-                      className="h-full cursor-pointer px-3 text-xs font-bold text-slate-700 hover:bg-slate-100 dark:text-[#c7d2fe] dark:hover:bg-[#1f2b49]"
+                      className="h-full cursor-pointer px-3 text-xs font-bold text-slate-700 hover:bg-slate-100 dark:text-slate-100 dark:hover:bg-slate-700"
                     >
                       أ+
                     </button>
@@ -5189,8 +5055,8 @@ export function LectureViewer({
                       onClick={() => setEditAlignment((v) => !v)}
                       className={`inline-flex min-h-[38px] cursor-pointer items-center gap-1.5 rounded-[10px] border px-3 text-xs font-bold ${
                         editAlignment
-                          ? 'border-amber-400 bg-amber-50 text-amber-900 dark:border-[#6b5417] dark:bg-[#241d0c] dark:text-[#fde68a]'
-                          : 'border-slate-300 bg-white text-slate-700 dark:border-[#33415f] dark:bg-[#172038] dark:text-[#c7d2fe]'
+                          ? 'border-amber-400 bg-amber-50 text-amber-900 dark:border-amber-800 dark:bg-amber-950 dark:text-amber-200'
+                          : 'border-slate-300 bg-white text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100'
                       }`}
                     >
                       <PencilLine className="h-3.5 w-3.5" />
@@ -5206,7 +5072,7 @@ export function LectureViewer({
                         setMobileToolsOpen(false);
                         handleRealign();
                       }}
-                      className="inline-flex min-h-[38px] cursor-pointer items-center gap-1.5 rounded-[10px] border border-indigo-300 bg-indigo-50 px-3 text-xs font-bold text-indigo-700 disabled:opacity-50 dark:border-[#33415f] dark:bg-[#172038] dark:text-[#c7d2fe]"
+                      className="inline-flex min-h-[38px] cursor-pointer items-center gap-1.5 rounded-[10px] border border-indigo-300 bg-indigo-50 px-3 text-xs font-bold text-indigo-700 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
                     >
                       {realigning ? (
                         <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -5239,7 +5105,7 @@ export function LectureViewer({
 
                 {/* Permanent Cloud Slide Images Storage (Google Drive) — accessible even for audio-less lectures */}
                 {hasSlides && (
-                  <div className="flex flex-wrap items-center gap-2 border-t border-slate-100 pt-2.5 text-xs dark:border-[#26324d]">
+                  <div className="flex flex-wrap items-center gap-2 border-t border-slate-100 pt-2.5 text-xs dark:border-slate-700">
                     {slidesDriveStatus !== null && (
                       <span
                         className={`inline-flex min-h-[36px] items-center gap-1.5 rounded-[10px] border px-3 font-bold ${
@@ -5261,7 +5127,7 @@ export function LectureViewer({
                           type="button"
                           disabled={driveSlidesSyncState !== 'idle'}
                           onClick={() => handleSaveSlidesToDrive()}
-                          className="inline-flex min-h-[38px] cursor-pointer items-center gap-1.5 rounded-[10px] border border-indigo-300 bg-indigo-50 px-3 font-bold text-indigo-700 disabled:opacity-50 dark:border-[#33415f] dark:bg-[#172038] dark:text-[#c7d2fe]"
+                          className="inline-flex min-h-[38px] cursor-pointer items-center gap-1.5 rounded-[10px] border border-indigo-300 bg-indigo-50 px-3 font-bold text-indigo-700 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
                         >
                           {driveSlidesSyncState === 'uploading' ? (
                             <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -5280,7 +5146,7 @@ export function LectureViewer({
                         type="button"
                         disabled={driveSlidesSyncState !== 'idle'}
                         onClick={() => handleLoadSlidesFromDrive()}
-                        className="inline-flex min-h-[38px] cursor-pointer items-center gap-1.5 rounded-[10px] bg-[#4f46e5] px-3 font-bold text-white disabled:opacity-50"
+                        className="inline-flex min-h-[38px] cursor-pointer items-center gap-1.5 rounded-[10px] bg-indigo-600 px-3 font-bold text-white disabled:opacity-50"
                       >
                         {driveSlidesSyncState === 'downloading' ? (
                           <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -5297,7 +5163,7 @@ export function LectureViewer({
                         type="button"
                         disabled={driveSlidesSyncState !== 'idle'}
                         onClick={() => attachSlidesInputRef.current?.click()}
-                        className="inline-flex min-h-[38px] cursor-pointer items-center gap-1.5 rounded-[10px] border border-amber-300 bg-amber-50 px-3 font-bold text-amber-800 disabled:opacity-50 dark:border-[#6b5417] dark:bg-[#241d0c] dark:text-[#fbbf24]"
+                        className="inline-flex min-h-[38px] cursor-pointer items-center gap-1.5 rounded-[10px] border border-amber-300 bg-amber-50 px-3 font-bold text-amber-800 disabled:opacity-50 dark:border-amber-800 dark:bg-amber-950 dark:text-amber-400"
                       >
                         <UploadCloud className="h-3.5 w-3.5" />
                         إرفاق السلايدات (PDF)
@@ -5336,10 +5202,10 @@ export function LectureViewer({
             {markImportantMode && (
               <div
                 role="status"
-                className="sticky top-[56px] z-20 mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-[14px] border border-amber-300 bg-amber-50/95 px-3.5 py-2.5 text-xs font-semibold text-amber-950 backdrop-blur dark:border-[#6b5417] dark:bg-[#241d0c]/95 dark:text-[#fde68a]"
+                className="sticky top-[56px] z-20 mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-300 bg-amber-50/95 px-3.5 py-2.5 text-xs font-semibold text-amber-950 backdrop-blur dark:border-amber-800 dark:bg-amber-950/95 dark:text-amber-200"
               >
                 <span className="inline-flex min-w-0 items-center gap-1.5">
-                  <Highlighter className="h-4 w-4 shrink-0 text-amber-600 dark:text-[#fbbf24]" />
+                  <Highlighter className="h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
                   <span>
                     وضع الهايلايت شغّال — اضغط على أي جملة عشان تلونها كمهمة أو تشيل التحديد
                     {importantItems.length > 0 && (
@@ -5352,7 +5218,7 @@ export function LectureViewer({
                 <button
                   type="button"
                   onClick={() => setMarkImportantMode(false)}
-                  className="inline-flex min-h-[36px] shrink-0 cursor-pointer items-center gap-1 rounded-[10px] bg-[#4f46e5] px-3.5 text-xs font-bold text-white transition hover:bg-indigo-700"
+                  className="inline-flex min-h-[36px] shrink-0 cursor-pointer items-center gap-1 rounded-[10px] bg-indigo-600 px-3.5 text-xs font-bold text-white transition hover:bg-indigo-700"
                 >
                   <Check className="h-3.5 w-3.5" />
                   تم
@@ -5383,7 +5249,7 @@ export function LectureViewer({
             )}
 
             {activeTopPanel === 'overview' && (overview || slideSummaries.length > 0) && (
-              <section className="mt-3 rounded-2xl border border-slate-200 bg-white p-4 sm:p-5 dark:border-slate-800 dark:bg-slate-900/90">
+              <section className="mt-3 rounded-xl border border-slate-200 bg-white p-4 sm:p-5 dark:border-slate-800 dark:bg-slate-900/90">
                 {overview && (
                   <div>
                     <h2 className="mb-2 text-xs font-bold text-indigo-600 dark:text-indigo-400">
@@ -5478,7 +5344,7 @@ export function LectureViewer({
             )}
 
             {activeTopPanel === 'points' && importantItems.length === 0 && (
-              <section className="mt-3 rounded-2xl border border-amber-200/80 bg-amber-50/40 p-4 sm:p-5 dark:border-amber-800/50 dark:bg-amber-950/20">
+              <section className="mt-3 rounded-xl border border-amber-200/80 bg-amber-50/40 p-4 sm:p-5 dark:border-amber-800/50 dark:bg-amber-950/20">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="inline-flex items-center gap-2 text-sm font-bold text-slate-900 dark:text-slate-100">
                     <Star className="h-4 w-4 shrink-0 text-amber-500" />
@@ -5493,7 +5359,7 @@ export function LectureViewer({
                           setMarkImportantMode(true);
                           setActiveTopPanel(null);
                         }}
-                        className="inline-flex min-h-[36px] cursor-pointer items-center gap-1.5 rounded-[10px] bg-amber-500 px-3 text-xs font-bold text-white hover:bg-amber-600"
+                        className="inline-flex min-h-[36px] cursor-pointer items-center gap-1.5 rounded-[10px] bg-amber-500 px-3 text-xs font-bold text-slate-950 hover:bg-amber-400"
                       >
                         <Highlighter className="h-3.5 w-3.5" />
                         تحديد المهم
@@ -5513,7 +5379,7 @@ export function LectureViewer({
             )}
 
             {activeTopPanel === 'points' && importantItems.length > 0 && (
-              <section className="mt-3 rounded-2xl border border-amber-200/80 bg-amber-50/40 p-4 sm:p-5 dark:border-amber-800/50 dark:bg-amber-950/20">
+              <section className="mt-3 rounded-xl border border-amber-200/80 bg-amber-50/40 p-4 sm:p-5 dark:border-amber-800/50 dark:bg-amber-950/20">
                 <div className="flex items-center justify-between gap-2">
                   <span className="inline-flex items-center gap-2 text-sm font-bold text-slate-900 sm:text-base dark:text-slate-100">
                     <Star className="h-4 w-4 shrink-0 fill-amber-400 text-amber-500" />
@@ -5561,27 +5427,27 @@ export function LectureViewer({
 
           {/* Pinned Single Slide Stage Mode (Single-elevation surface matching مهم المادة) */}
           {effectiveLayoutMode === 'stage' && currentGroup && (
-            <section className="scroll-mt-24 grid gap-5 rounded-[14px] border border-slate-200 bg-white p-4 sm:p-5 md:grid-cols-12 md:items-start dark:border-[#26324d] dark:bg-[#121a2e]">
+            <section className="scroll-mt-24 grid gap-5 rounded-xl border border-slate-200 bg-white p-4 sm:p-5 md:grid-cols-12 md:items-start dark:border-slate-700 dark:bg-slate-900">
               {/* Pinned Slide Column + Personal Notes */}
               <div className="min-w-0 space-y-3 md:sticky md:top-20 md:col-span-6">
                 {/* Slide Navigation Bar — hairline bottom border, zero nested card box */}
-                <div className="relative z-10 flex min-w-0 items-center justify-between gap-2 border-b border-slate-200/80 pb-2.5 dark:border-[#26324d]">
+                <div className="relative z-10 flex min-w-0 items-center justify-between gap-2 border-b border-slate-200/80 pb-2.5 dark:border-slate-700">
                   <button
                     type="button"
                     disabled={safeCurrentSlide <= 1}
                     onClick={() => setCurrentSlide((s) => Math.max(1, s - 1))}
                     aria-label="السلايد السابق"
-                    className="inline-flex h-10 w-10 shrink-0 cursor-pointer items-center justify-center rounded-[10px] border border-slate-300 bg-white text-slate-700 transition hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-40 dark:border-[#33415f] dark:bg-[#172038] dark:text-[#c7d2fe] dark:hover:bg-[#1f2b49]"
+                    className="inline-flex h-10 w-10 shrink-0 cursor-pointer items-center justify-center rounded-[10px] border border-slate-300 bg-white text-slate-700 transition hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-40 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:hover:bg-slate-700"
                   >
                     <ChevronRight className="h-4 w-4" />
                   </button>
 
-                  <div className="flex min-w-0 flex-1 items-center gap-1.5 text-xs font-bold text-slate-700 dark:text-[#eef2ff]">
+                  <div className="flex min-w-0 flex-1 items-center gap-1.5 text-xs font-bold text-slate-700 dark:text-slate-100">
                     <select
                       aria-label={`اختر ${unitLabel}`}
                       value={safeCurrentSlide}
                       onChange={(e) => setCurrentSlide(Number(e.target.value))}
-                      className="min-h-[40px] w-full min-w-0 max-w-full flex-1 cursor-pointer truncate rounded-[10px] border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-bold text-slate-800 focus:border-[#4f46e5] focus:outline-none dark:border-[#33415f] dark:bg-[#172038] dark:text-[#eef2ff]"
+                      className="min-h-[40px] w-full min-w-0 max-w-full flex-1 cursor-pointer truncate rounded-[10px] border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-bold text-slate-800 focus:border-indigo-600 focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
                     >
                       {slideGroups.map((g) => (
                         <option key={g.slideNumber} value={g.slideNumber}>
@@ -5589,7 +5455,7 @@ export function LectureViewer({
                         </option>
                       ))}
                     </select>
-                    <span dir="ltr" className="font-num shrink-0 text-[11px] text-slate-500 dark:text-[#8b97b3]">
+                    <span dir="ltr" className="font-num shrink-0 text-[11px] text-slate-500 dark:text-slate-400">
                       / {slideCount}
                     </span>
                   </div>
@@ -5599,7 +5465,7 @@ export function LectureViewer({
                     disabled={safeCurrentSlide >= slideCount}
                     onClick={() => setCurrentSlide((s) => Math.min(slideCount, s + 1))}
                     aria-label="السلايد التالي"
-                    className="inline-flex h-10 w-10 shrink-0 cursor-pointer items-center justify-center rounded-[10px] border border-slate-300 bg-white text-slate-700 transition hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-40 dark:border-[#33415f] dark:bg-[#172038] dark:text-[#c7d2fe] dark:hover:bg-[#1f2b49]"
+                    className="inline-flex h-10 w-10 shrink-0 cursor-pointer items-center justify-center rounded-[10px] border border-slate-300 bg-white text-slate-700 transition hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-40 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:hover:bg-slate-700"
                   >
                     <ChevronLeft className="h-4 w-4" />
                   </button>
@@ -5839,10 +5705,10 @@ export function LectureViewer({
                                         let tone = 'hover:underline hover:decoration-dotted';
                                         if (seg.important) {
                                           tone =
-                                            'bg-amber-200/85 font-semibold text-slate-900 px-1 dark:bg-[#3d2e0b] dark:text-[#fde68a]';
+                                            'bg-amber-200/85 font-semibold text-slate-900 px-1 dark:bg-amber-900 dark:text-amber-200';
                                         } else if (seg.kind === 'extra') {
                                           tone =
-                                            'bg-indigo-50 text-slate-900 px-0.5 dark:bg-[#172038] dark:text-[#c7d2fe]';
+                                            'bg-indigo-50 text-slate-900 px-0.5 dark:bg-slate-800 dark:text-slate-100';
                                         } else if (seg.kind === 'side') {
                                           tone = 'opacity-60 text-[0.92em]';
                                         } else if (seg.low) {
@@ -5973,10 +5839,10 @@ export function LectureViewer({
                 <section
                   key={group.slideNumber}
                   id={`s${group.slideNumber}`}
-                  className={`scroll-mt-28 rounded-[14px] border bg-white break-inside-avoid dark:bg-[#121a2e] ${
+                  className={`scroll-mt-28 rounded-xl border bg-white break-inside-avoid dark:bg-slate-900 ${
                     isDeepLinkedSlide
-                      ? 'border-[#4f46e5] ring-2 ring-[#4f46e5]/25'
-                      : 'border-slate-200 dark:border-[#26324d]'
+                      ? 'border-indigo-600 ring-2 ring-indigo-600/25'
+                      : 'border-slate-200 dark:border-slate-700'
                   } ${
                     hasSlides
                       ? 'grid gap-5 p-4 sm:p-5 lg:grid-cols-2 lg:items-start'
@@ -6146,10 +6012,10 @@ export function LectureViewer({
                                     let tone = 'hover:underline hover:decoration-dotted';
                                     if (seg.important) {
                                       tone =
-                                        'bg-amber-200/85 font-semibold text-slate-900 px-1 dark:bg-[#3d2e0b] dark:text-[#fde68a]';
+                                        'bg-amber-200/85 font-semibold text-slate-900 px-1 dark:bg-amber-900 dark:text-amber-200';
                                     } else if (seg.kind === 'extra') {
                                       tone =
-                                        'bg-indigo-50 text-slate-900 px-0.5 dark:bg-[#172038] dark:text-[#c7d2fe]';
+                                        'bg-indigo-50 text-slate-900 px-0.5 dark:bg-slate-800 dark:text-slate-100';
                                     } else if (seg.kind === 'side') {
                                       tone = 'opacity-60 text-[0.92em]';
                                     } else if (seg.low) {
@@ -6263,14 +6129,14 @@ export function LectureViewer({
 
           {/* Floating Feedback Toast */}
           {shortcutToast && (
-            <div className="pointer-events-none fixed bottom-24 left-1/2 z-40 -translate-x-1/2 whitespace-nowrap rounded-full bg-slate-900/90 px-4 py-1.5 text-xs font-bold text-white shadow-lg dark:bg-slate-100 dark:text-slate-900 print:hidden">
+            <div className="pointer-events-none fixed bottom-24 left-1/2 z-40 -translate-x-1/2 whitespace-nowrap rounded-full bg-slate-900/90 border border-slate-700/80 px-4 py-1.5 text-xs font-bold text-white dark:border-slate-300/80 dark:bg-slate-100 dark:text-slate-900 print:hidden">
               {shortcutToast}
             </div>
           )}
 
           {/* Compact Bottom Audio Player matching مهم المادة */}
           {hasAudioFile && effectiveAudioSrc && (
-            <div className="fixed inset-x-0 bottom-0 z-30 border-t border-slate-200 bg-white/95 px-3 py-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] backdrop-blur dark:border-[#26324d] dark:bg-[#0b1120]/95 print:hidden">
+            <div className="fixed inset-x-0 bottom-0 z-30 border-t border-slate-200 bg-white/95 px-3 py-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] backdrop-blur dark:border-slate-700 dark:bg-slate-950/95 print:hidden">
               <div className="mx-auto max-w-[960px]">
                 <AudioTimelineBar
                   segments={segments}
@@ -6304,7 +6170,7 @@ export function LectureViewer({
                     type="button"
                     dir="ltr"
                     onClick={cyclePlaybackRate}
-                    className="font-num min-h-[40px] shrink-0 cursor-pointer rounded-[10px] border border-slate-300 bg-white px-3 text-xs font-bold text-slate-800 sm:hidden dark:border-[#33415f] dark:bg-[#172038] dark:text-[#c7d2fe]"
+                    className="font-num min-h-[40px] shrink-0 cursor-pointer rounded-[10px] border border-slate-300 bg-white px-3 text-xs font-bold text-slate-800 sm:hidden dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
                   >
                     {playbackRate}x
                   </button>
@@ -6318,8 +6184,8 @@ export function LectureViewer({
                         onClick={() => applyPlaybackRate(rate)}
                         className={`font-num cursor-pointer rounded-[8px] border px-2 py-1 text-xs font-bold transition ${
                           playbackRate === rate
-                            ? 'border-[#4f46e5] bg-[#4f46e5] text-white'
-                            : 'border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100 dark:border-[#33415f] dark:bg-[#172038] dark:text-[#c7d2fe] dark:hover:bg-[#1f2b49]'
+                            ? 'border-indigo-600 bg-indigo-600 text-white'
+                            : 'border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:hover:bg-slate-700'
                         }`}
                       >
                         {rate}x
@@ -6431,7 +6297,7 @@ export function LectureViewer({
         onClick={() => setShareModalOpen(false)}
       >
         <div
-          className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-5 shadow-xl dark:border-slate-700 dark:bg-slate-900"
+          className="w-full max-w-md rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-700 dark:bg-slate-900"
           onClick={(e) => e.stopPropagation()}
         >
           <div className="mb-3 flex items-center justify-between gap-2">

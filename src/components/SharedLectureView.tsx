@@ -302,7 +302,7 @@ export function SharedLectureView({ shareId, theme, onToggleTheme }: SharedLectu
   if (error || !data) {
     return (
       <div className="mx-auto flex min-h-screen max-w-md flex-col items-center justify-center px-4 text-center">
-        <div className="mb-3 flex h-12 w-12 items-center justify-center rounded-2xl bg-rose-50 text-rose-600 dark:bg-rose-950/50 dark:text-rose-400">
+        <div className="mb-3 flex h-12 w-12 items-center justify-center rounded-xl bg-rose-50 text-rose-600 dark:bg-rose-950/50 dark:text-rose-400">
           <AlertTriangle className="h-6 w-6" />
         </div>
         <h1 className="text-lg font-bold text-slate-900 dark:text-slate-100">
@@ -313,7 +313,7 @@ export function SharedLectureView({ shareId, theme, onToggleTheme }: SharedLectu
         </p>
         <a
           href="/"
-          className="mt-5 inline-flex items-center justify-center rounded-xl bg-indigo-600 px-5 py-2.5 text-sm font-bold text-white transition hover:bg-indigo-700"
+          className="mt-5 inline-flex min-h-[44px] items-center justify-center rounded-[10px] bg-indigo-600 px-5 text-sm font-bold text-white transition hover:bg-indigo-700 dark:bg-indigo-400 dark:text-slate-950 dark:hover:bg-indigo-300"
         >
           الذهاب للصفحة الرئيسية
         </a>
@@ -337,9 +337,18 @@ export function SharedLectureView({ shareId, theme, onToggleTheme }: SharedLectu
 
   return (
     <div className="mx-auto max-w-5xl px-4 py-4 pb-20 sm:px-6 sm:py-6">
-      <header className="mb-4 flex items-start justify-between gap-3 border-b border-slate-200/80 pb-4 dark:border-slate-800">
+      <header className="mb-4 flex items-start justify-between gap-3 border-b border-slate-200 pb-4 dark:border-slate-700">
         <div className="min-w-0 flex-1">
-          <div className="mb-1.5 flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
+          <div className="mb-2 flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
+            <a
+              href="/"
+              aria-label="ملخص المحاضرات"
+              className="inline-flex items-center gap-1.5 font-bold text-slate-800 hover:text-indigo-600 dark:text-slate-200 dark:hover:text-indigo-300"
+            >
+              <img src="/icon.svg" alt="" className="h-5 w-5 shrink-0 rounded-md" />
+              <span>ملخص المحاضرات</span>
+            </a>
+            <span aria-hidden="true">·</span>
             <span className="inline-flex items-center gap-1 rounded-md bg-indigo-50 px-2 py-0.5 font-bold text-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-300">
               <Share2 className="h-3 w-3" />
               محاضرة مشارَكة كاملة
@@ -373,7 +382,7 @@ export function SharedLectureView({ shareId, theme, onToggleTheme }: SharedLectu
               </span>
             )}
             {(data.hasSlidesFile || (isPptSlides && (data.slideAssets || []).some((a) => a.renderedImage))) && (
-              <span className="inline-flex items-center gap-1 rounded-md bg-sky-50 px-1.5 py-0.5 text-[11px] font-bold text-sky-700 dark:bg-sky-950/50 dark:text-sky-300">
+              <span className="inline-flex items-center gap-1 rounded-md bg-slate-100 px-1.5 py-0.5 text-[11px] font-bold text-slate-700 dark:bg-slate-800 dark:text-slate-300">
                 <FileText className="h-3 w-3" />
                 سلايدات
               </span>
@@ -390,22 +399,22 @@ export function SharedLectureView({ shareId, theme, onToggleTheme }: SharedLectu
 
       {/* Audio Player bar when recording is available */}
       {hasAudioPlayer && data.audioUrl && (
-        <section className="mb-4 rounded-2xl border border-indigo-200/80 bg-white p-3 shadow-xs dark:border-indigo-900/60 dark:bg-slate-900 print:hidden">
-          <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
-            <div className="inline-flex items-center gap-1.5 text-xs font-bold text-indigo-800 dark:text-indigo-300">
+        <section className="mb-4 rounded-xl border border-slate-200 bg-white p-3.5 dark:border-slate-700 dark:bg-slate-900 print:hidden">
+          <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+            <div className="inline-flex items-center gap-1.5 text-xs font-bold text-indigo-700 dark:text-indigo-300">
               <Headphones className="h-4 w-4" />
               التسجيل الصوتي للمحاضرة
             </div>
-            <div className="flex items-center gap-1.5">
+            <div className="flex flex-wrap items-center gap-1.5">
               {SPEED_OPTIONS.map((spd) => (
                 <button
                   key={spd}
                   type="button"
                   onClick={() => setPlaybackRate(spd)}
-                  className={`font-num cursor-pointer rounded-lg px-2 py-0.5 text-[11px] font-bold transition ${
+                  className={`font-num inline-flex min-h-[36px] min-w-[36px] cursor-pointer items-center justify-center rounded-lg px-2 text-xs font-bold transition ${
                     playbackRate === spd
-                      ? 'bg-indigo-600 text-white'
-                      : 'bg-slate-100 text-slate-600 hover:bg-slate-200 dark:bg-slate-800 dark:text-slate-300'
+                      ? 'bg-indigo-600 text-white dark:bg-indigo-400 dark:text-slate-950'
+                      : 'border border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300'
                   }`}
                 >
                   {spd}x
@@ -413,9 +422,9 @@ export function SharedLectureView({ shareId, theme, onToggleTheme }: SharedLectu
               ))}
               <a
                 href={`${data.audioUrl}?download=1`}
-                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2 py-0.5 text-[11px] font-bold text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                className="inline-flex min-h-[36px] items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 text-xs font-bold text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
               >
-                <Download className="h-3 w-3" />
+                <Download className="h-3.5 w-3.5" />
                 MP3
               </a>
             </div>
@@ -434,7 +443,7 @@ export function SharedLectureView({ shareId, theme, onToggleTheme }: SharedLectu
 
       {/* Interactive Slide Stage (PDF / PPTX images / Extracted slide text) */}
       {hasVisualSlideViewer && (
-        <section className="mb-4 rounded-2xl border border-slate-200/90 bg-white p-3.5 shadow-xs dark:border-slate-800 dark:bg-slate-900 print:hidden">
+        <section className="mb-4 rounded-xl border border-slate-200 bg-white p-3.5 dark:border-slate-700 dark:bg-slate-900 print:hidden">
           <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <span className="inline-flex items-center gap-1 rounded-lg bg-slate-100 px-2.5 py-1 text-xs font-bold text-slate-800 dark:bg-slate-800 dark:text-slate-100">
@@ -448,12 +457,12 @@ export function SharedLectureView({ shareId, theme, onToggleTheme }: SharedLectu
               )}
             </div>
 
-            <div className="flex items-center gap-1.5">
+            <div className="flex flex-wrap items-center gap-1.5">
               <button
                 type="button"
                 disabled={safeSlide <= 1}
                 onClick={() => setCurrentSlide((s) => Math.max(1, s - 1))}
-                className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 text-xs font-bold text-slate-700 hover:bg-slate-50 disabled:opacity-40 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                className="inline-flex min-h-[44px] cursor-pointer items-center gap-1 rounded-[10px] border border-slate-200 bg-white px-3 text-xs font-bold text-slate-700 hover:bg-slate-50 disabled:opacity-40 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
               >
                 <ChevronRight className="h-3.5 w-3.5" />
                 السابق
@@ -462,7 +471,7 @@ export function SharedLectureView({ shareId, theme, onToggleTheme }: SharedLectu
                 type="button"
                 disabled={safeSlide >= totalSlides}
                 onClick={() => setCurrentSlide((s) => Math.min(totalSlides, s + 1))}
-                className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 text-xs font-bold text-slate-700 hover:bg-slate-50 disabled:opacity-40 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                className="inline-flex min-h-[44px] cursor-pointer items-center gap-1 rounded-[10px] border border-slate-200 bg-white px-3 text-xs font-bold text-slate-700 hover:bg-slate-50 disabled:opacity-40 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
               >
                 التالي
                 <ChevronLeft className="h-3.5 w-3.5" />
@@ -470,7 +479,7 @@ export function SharedLectureView({ shareId, theme, onToggleTheme }: SharedLectu
               {data.slidesUrl && (
                 <a
                   href={`${data.slidesUrl}?download=1`}
-                  className="inline-flex h-8 items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 text-xs font-bold text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                  className="inline-flex min-h-[44px] items-center gap-1 rounded-[10px] border border-slate-200 bg-white px-3 text-xs font-bold text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
                 >
                   <Download className="h-3.5 w-3.5" />
                   PDF
@@ -480,7 +489,7 @@ export function SharedLectureView({ shareId, theme, onToggleTheme }: SharedLectu
           </div>
 
           {!isPptSlides && data.hasSlidesFile ? (
-            <div className="overflow-hidden rounded-xl border border-slate-200/80 bg-slate-50 dark:border-slate-800 dark:bg-slate-950">
+            <div className="overflow-hidden rounded-xl border border-slate-200 bg-slate-50 dark:border-slate-700 dark:bg-slate-950">
               <SlideCanvas
                 pdf={pdfDoc}
                 pageNumber={safeSlide}
@@ -490,7 +499,7 @@ export function SharedLectureView({ shareId, theme, onToggleTheme }: SharedLectu
               />
             </div>
           ) : activeAsset?.renderedImage ? (
-            <div className="overflow-hidden rounded-xl border border-slate-200/80 bg-slate-50 text-center dark:border-slate-800 dark:bg-slate-950">
+            <div className="overflow-hidden rounded-xl border border-slate-200 bg-slate-50 text-center dark:border-slate-700 dark:bg-slate-950">
               <img
                 src={sharedMediaUrl(activeAsset.renderedImage)}
                 alt={`${unitLabel} ${safeSlide}`}
@@ -498,7 +507,7 @@ export function SharedLectureView({ shareId, theme, onToggleTheme }: SharedLectu
               />
             </div>
           ) : (activeAsset?.text || activeSummary?.sourceText) ? (
-            <div className="rounded-xl border border-slate-200/80 bg-slate-50 p-4 dark:border-slate-800 dark:bg-slate-950/60">
+            <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 dark:border-slate-700 dark:bg-slate-950/60">
               <p className="mb-1.5 text-[11px] font-bold text-slate-500 dark:text-slate-400">
                 النص المستخرج من {unitLabel} {safeSlide}
               </p>
@@ -510,7 +519,7 @@ export function SharedLectureView({ shareId, theme, onToggleTheme }: SharedLectu
               </p>
             </div>
           ) : (
-            <div className="rounded-xl border border-dashed border-slate-200 bg-slate-50/70 p-6 text-center text-xs text-slate-500 dark:border-slate-800 dark:bg-slate-950/40 dark:text-slate-400">
+            <div className="rounded-xl border border-dashed border-slate-200 bg-slate-50/70 p-6 text-center text-xs text-slate-500 dark:border-slate-700 dark:bg-slate-950/40 dark:text-slate-400">
               ملف صورة {unitLabel} {safeSlide} غير متاح حالياً على السيرفر — تقدر تذاكر الملخص والتفريغ والأسئلة بالأسفل.
             </div>
           )}
@@ -560,10 +569,10 @@ export function SharedLectureView({ shareId, theme, onToggleTheme }: SharedLectu
           <button
             type="button"
             onClick={() => setActiveTab('summary')}
-            className={`inline-flex min-h-[38px] cursor-pointer items-center justify-center gap-1.5 rounded-xl border px-3 text-xs font-bold transition ${
+            className={`inline-flex min-h-[44px] cursor-pointer items-center justify-center gap-1.5 rounded-[10px] border px-3 text-xs font-bold transition ${
               activeTab === 'summary'
-                ? 'border-indigo-500 bg-indigo-600 text-white dark:border-indigo-400'
-                : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200'
+                ? 'border-indigo-600 bg-indigo-600 text-white dark:border-indigo-400 dark:bg-indigo-400 dark:text-slate-950'
+                : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800'
             }`}
           >
             <ListChecks className="h-3.5 w-3.5 shrink-0" />
@@ -573,10 +582,10 @@ export function SharedLectureView({ shareId, theme, onToggleTheme }: SharedLectu
             <button
               type="button"
               onClick={() => setActiveTab('points')}
-              className={`inline-flex min-h-[38px] cursor-pointer items-center justify-center gap-1.5 rounded-xl border px-3 text-xs font-bold transition ${
+              className={`inline-flex min-h-[44px] cursor-pointer items-center justify-center gap-1.5 rounded-[10px] border px-3 text-xs font-bold transition ${
                 activeTab === 'points'
-                  ? 'border-amber-500 bg-amber-500 text-white'
-                  : 'border-amber-200 bg-amber-50/70 text-amber-900 hover:bg-amber-100/70 dark:border-amber-800/60 dark:bg-amber-950/40 dark:text-amber-200'
+                  ? 'border-amber-500 bg-amber-500 text-slate-950'
+                  : 'border-amber-200 bg-amber-50/70 text-amber-900 hover:bg-amber-100/70 dark:border-amber-800/60 dark:bg-amber-950/35 dark:text-amber-200'
               }`}
             >
               <Star className="h-3.5 w-3.5 shrink-0" />
@@ -587,10 +596,10 @@ export function SharedLectureView({ shareId, theme, onToggleTheme }: SharedLectu
             <button
               type="button"
               onClick={() => setActiveTab('transcript')}
-              className={`inline-flex min-h-[38px] cursor-pointer items-center justify-center gap-1.5 rounded-xl border px-3 text-xs font-bold transition ${
+              className={`inline-flex min-h-[44px] cursor-pointer items-center justify-center gap-1.5 rounded-[10px] border px-3 text-xs font-bold transition ${
                 activeTab === 'transcript'
-                  ? 'border-indigo-500 bg-indigo-600 text-white dark:border-indigo-400'
-                  : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200'
+                  ? 'border-indigo-600 bg-indigo-600 text-white dark:border-indigo-400 dark:bg-indigo-400 dark:text-slate-950'
+                  : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800'
               }`}
             >
               <BookOpenText className="h-3.5 w-3.5 shrink-0" />
@@ -601,10 +610,10 @@ export function SharedLectureView({ shareId, theme, onToggleTheme }: SharedLectu
             <button
               type="button"
               onClick={() => setActiveTab('studykit')}
-              className={`inline-flex min-h-[38px] cursor-pointer items-center justify-center gap-1.5 rounded-xl border px-3 text-xs font-bold transition ${
+              className={`inline-flex min-h-[44px] cursor-pointer items-center justify-center gap-1.5 rounded-[10px] border px-3 text-xs font-bold transition ${
                 activeTab === 'studykit'
-                  ? 'border-indigo-500 bg-indigo-600 text-white dark:border-indigo-400'
-                  : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200'
+                  ? 'border-indigo-600 bg-indigo-600 text-white dark:border-indigo-400 dark:bg-indigo-400 dark:text-slate-950'
+                  : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800'
               }`}
             >
               <Sparkles className="h-3.5 w-3.5 shrink-0" />
@@ -615,10 +624,10 @@ export function SharedLectureView({ shareId, theme, onToggleTheme }: SharedLectu
             <button
               type="button"
               onClick={() => setActiveTab('files')}
-              className={`inline-flex min-h-[38px] cursor-pointer items-center justify-center gap-1.5 rounded-xl border px-3 text-xs font-bold transition ${
+              className={`inline-flex min-h-[44px] cursor-pointer items-center justify-center gap-1.5 rounded-[10px] border px-3 text-xs font-bold transition ${
                 activeTab === 'files'
-                  ? 'border-indigo-500 bg-indigo-600 text-white dark:border-indigo-400'
-                  : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200'
+                  ? 'border-indigo-600 bg-indigo-600 text-white dark:border-indigo-400 dark:bg-indigo-400 dark:text-slate-950'
+                  : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800'
               }`}
             >
               <Download className="h-3.5 w-3.5 shrink-0" />
@@ -631,7 +640,7 @@ export function SharedLectureView({ shareId, theme, onToggleTheme }: SharedLectu
           <button
             type="button"
             onClick={handleCopyText}
-            className="inline-flex min-h-[36px] flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 text-xs font-bold text-slate-700 transition hover:bg-slate-50 sm:flex-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+            className="inline-flex min-h-[44px] flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-[10px] border border-slate-200 bg-white px-3 text-xs font-bold text-slate-700 transition hover:bg-slate-50 sm:flex-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
           >
             {copied ? <Check className="h-3.5 w-3.5 text-emerald-600" /> : <Copy className="h-3.5 w-3.5" />}
             {copied ? 'تم النسخ' : 'نسخ الملخص'}
@@ -639,7 +648,7 @@ export function SharedLectureView({ shareId, theme, onToggleTheme }: SharedLectu
           <button
             type="button"
             onClick={() => window.print()}
-            className="inline-flex min-h-[36px] flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 text-xs font-bold text-slate-700 transition hover:bg-slate-50 sm:flex-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+            className="inline-flex min-h-[44px] flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-[10px] border border-slate-200 bg-white px-3 text-xs font-bold text-slate-700 transition hover:bg-slate-50 sm:flex-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
           >
             <Printer className="h-3.5 w-3.5" />
             طباعة PDF
@@ -649,7 +658,7 @@ export function SharedLectureView({ shareId, theme, onToggleTheme }: SharedLectu
 
       {/* Executive Overview */}
       {data.overview && activeTab === 'summary' && (
-        <section className="mb-4 rounded-2xl border border-indigo-200/80 bg-indigo-50/50 p-4 dark:border-indigo-900/60 dark:bg-indigo-950/25">
+        <section className="mb-4 rounded-xl border border-indigo-200/80 bg-indigo-50/50 p-4 dark:border-indigo-900/60 dark:bg-indigo-950/25">
           <h2 className="mb-1.5 flex items-center gap-1.5 text-xs font-bold text-indigo-800 dark:text-indigo-300">
             <Layers className="h-3.5 w-3.5" />
             نظرة عامة على المحاضرة
@@ -668,14 +677,14 @@ export function SharedLectureView({ shareId, theme, onToggleTheme }: SharedLectu
               <button
                 type="button"
                 onClick={() => setShowOriginalText((v) => !v)}
-                className="cursor-pointer rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-bold text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300"
+                className="min-h-[36px] cursor-pointer rounded-lg border border-slate-200 bg-white px-3 text-xs font-bold text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300"
               >
                 {showOriginalText ? 'إخفاء نص السلايد الأصلي' : 'إظهار نص السلايد الأصلي'}
               </button>
             </div>
           )}
           {data.slideSummaries.length === 0 ? (
-            <div className="rounded-2xl border border-slate-200 bg-white p-6 text-center text-sm text-slate-500 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-400">
+            <div className="rounded-xl border border-slate-200 bg-white p-6 text-center text-sm text-slate-500 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-400">
               مفيش ملخصات منشورة في النسخة دي.
             </div>
           ) : (
@@ -684,7 +693,7 @@ export function SharedLectureView({ shareId, theme, onToggleTheme }: SharedLectu
               return (
                 <article
                   key={s.slide}
-                  className="rounded-2xl border border-slate-200/90 bg-white p-4 shadow-xs dark:border-slate-800 dark:bg-slate-900"
+                  className="rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-700 dark:bg-slate-900"
                 >
                   <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
                     <div className="flex flex-wrap items-center gap-2">
@@ -744,7 +753,7 @@ export function SharedLectureView({ shareId, theme, onToggleTheme }: SharedLectu
                     </p>
                   )}
                   {showOriginalText && s.sourceText && (
-                    <div className="mt-3 rounded-xl border border-slate-200/80 bg-slate-50 p-3 dark:border-slate-800 dark:bg-slate-950/50">
+                    <div className="mt-3 rounded-xl border border-slate-200 bg-slate-50 p-3 dark:border-slate-700 dark:bg-slate-950/50">
                       <p className="mb-1 text-[10px] font-bold text-slate-400">
                         النص الأصلي من {unitLabel} {s.slide}
                       </p>
@@ -778,7 +787,7 @@ export function SharedLectureView({ shareId, theme, onToggleTheme }: SharedLectu
           {importantItems.map((seg, idx) => (
             <div
               key={idx}
-              className="rounded-2xl border border-amber-200/90 bg-amber-50/50 p-3.5 dark:border-amber-900/60 dark:bg-amber-950/25"
+              className="rounded-xl border border-amber-200/90 bg-amber-50/50 p-3.5 dark:border-amber-900/60 dark:bg-amber-950/25"
             >
               <div className="mb-1.5 flex flex-wrap items-center gap-2 text-[11px] font-bold">
                 <button
@@ -800,7 +809,7 @@ export function SharedLectureView({ shareId, theme, onToggleTheme }: SharedLectu
                 </button>
                 {seg.why && <span className="text-amber-800 dark:text-amber-300">{seg.why}</span>}
               </div>
-              <p dir="rtl" className="text-sm leading-relaxed text-slate-800 text-right dark:text-slate-200">
+              <p dir="auto" className="text-sm leading-relaxed text-slate-800 text-start dark:text-slate-200">
                 {seg.text}
               </p>
             </div>
@@ -818,10 +827,10 @@ export function SharedLectureView({ shareId, theme, onToggleTheme }: SharedLectu
               value={queryText}
               onChange={(e) => setQueryText(e.target.value)}
               placeholder="ابحث داخل التفريغ الصوتي…"
-              className="w-full rounded-xl border border-slate-200 bg-white py-2.5 pr-9 pl-3 text-sm text-slate-900 placeholder:text-slate-400 focus:border-indigo-500 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+              className="min-h-[44px] w-full rounded-[10px] border border-slate-200 bg-white py-2.5 pr-9 pl-3 text-sm text-slate-900 placeholder:text-slate-400 focus:border-indigo-500 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100 dark:focus:border-indigo-400"
             />
           </div>
-          <div className="divide-y divide-slate-100 rounded-2xl border border-slate-200 bg-white dark:divide-slate-800 dark:border-slate-800 dark:bg-slate-900">
+          <div className="divide-y divide-slate-200 rounded-xl border border-slate-200 bg-white dark:divide-slate-700 dark:border-slate-700 dark:bg-slate-900">
             {filteredSegments.map(({ seg, i }) => {
               const isPlayingHere = i === activeSegIdx;
               return (
@@ -829,7 +838,7 @@ export function SharedLectureView({ shareId, theme, onToggleTheme }: SharedLectu
                   key={i}
                   className={`p-3.5 transition ${
                     isPlayingHere
-                      ? 'bg-indigo-50/80 ring-1 ring-inset ring-indigo-300 dark:bg-indigo-950/35 dark:ring-indigo-700'
+                      ? 'bg-indigo-50/80 ring-1 ring-inset ring-indigo-300/70 dark:bg-indigo-950/35 dark:ring-indigo-400/50'
                       : seg.important
                         ? 'bg-amber-50/40 dark:bg-amber-950/15'
                         : ''
@@ -842,7 +851,7 @@ export function SharedLectureView({ shareId, theme, onToggleTheme }: SharedLectu
                       </span>
                     </div>
                   )}
-                  <p dir="rtl" className="text-sm leading-relaxed text-slate-800 text-right dark:text-slate-200">
+                  <p dir="auto" className="text-sm leading-relaxed text-slate-800 text-start dark:text-slate-200">
                     <button
                       type="button"
                       dir="ltr"
@@ -896,10 +905,10 @@ export function SharedLectureView({ shareId, theme, onToggleTheme }: SharedLectu
             {data.hasAudioFile && data.audioUrl && (
               <a
                 href={`${data.audioUrl}?download=1`}
-                className="flex items-center justify-between gap-3 rounded-2xl border border-slate-200 bg-white p-4 transition hover:border-indigo-400 dark:border-slate-800 dark:bg-slate-900"
+                className="flex items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white p-4 transition hover:border-indigo-400 dark:border-slate-700 dark:bg-slate-900"
               >
                 <div className="flex items-center gap-3">
-                  <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-emerald-50 text-emerald-600 dark:bg-emerald-950/50 dark:text-emerald-400">
+                  <div className="flex h-10 w-10 items-center justify-center rounded-[10px] bg-emerald-50 text-emerald-600 dark:bg-emerald-950/50 dark:text-emerald-400">
                     <Headphones className="h-5 w-5" />
                   </div>
                   <div>
@@ -915,10 +924,10 @@ export function SharedLectureView({ shareId, theme, onToggleTheme }: SharedLectu
             {data.hasSlidesFile && data.slidesUrl && (
               <a
                 href={`${data.slidesUrl}?download=1`}
-                className="flex items-center justify-between gap-3 rounded-2xl border border-slate-200 bg-white p-4 transition hover:border-indigo-400 dark:border-slate-800 dark:bg-slate-900"
+                className="flex items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white p-4 transition hover:border-indigo-400 dark:border-slate-700 dark:bg-slate-900"
               >
                 <div className="flex items-center gap-3">
-                  <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-sky-50 text-sky-600 dark:bg-sky-950/50 dark:text-sky-400">
+                  <div className="flex h-10 w-10 items-center justify-center rounded-[10px] bg-indigo-50 text-indigo-600 dark:bg-indigo-950/50 dark:text-indigo-400">
                     <FileText className="h-5 w-5" />
                   </div>
                   <div>
@@ -934,16 +943,16 @@ export function SharedLectureView({ shareId, theme, onToggleTheme }: SharedLectu
           </div>
 
           {embeddedMediaItems.length > 0 && (
-            <div className="rounded-2xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
+            <div className="rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-700 dark:bg-slate-900">
               <h3 className="mb-3 flex items-center gap-1.5 text-xs font-bold text-slate-700 dark:text-slate-200">
-                <Video className="h-4 w-4 text-indigo-600" />
+                <Video className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />
                 وسائط مدمجة داخل السلايدات
               </h3>
               <div className="space-y-3">
                 {embeddedMediaItems.map((m, idx) => (
                   <div
                     key={idx}
-                    className="rounded-xl border border-slate-200/80 bg-slate-50 p-3 dark:border-slate-800 dark:bg-slate-950/50"
+                    className="rounded-xl border border-slate-200 bg-slate-50 p-3 dark:border-slate-700 dark:bg-slate-950/50"
                   >
                     <p className="mb-2 text-xs font-bold text-slate-700 dark:text-slate-300">
                       {unitLabel} {m.slide} — {m.label}
@@ -971,7 +980,7 @@ export function SharedLectureView({ shareId, theme, onToggleTheme }: SharedLectu
           )}
 
           {externalLinkItems.length > 0 && (
-            <div className="rounded-2xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
+            <div className="rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-700 dark:bg-slate-900">
               <h3 className="mb-2.5 text-xs font-bold text-slate-700 dark:text-slate-200">
                 روابط خارجية من السلايدات
               </h3>
@@ -997,7 +1006,7 @@ export function SharedLectureView({ shareId, theme, onToggleTheme }: SharedLectu
         </section>
       )}
 
-      <footer className="mt-8 border-t border-slate-200/80 pt-4 text-center text-xs text-slate-500 dark:border-slate-800 dark:text-slate-400 print:hidden">
+      <footer className="mt-8 border-t border-slate-200 pt-4 text-center text-xs text-slate-500 dark:border-slate-700 dark:text-slate-400 print:hidden">
         تمت مشاركة هذه المحاضرة للقراءة فقط — لا تشمل ملفات حساب صاحب المحاضرة الخاصة.
       </footer>
     </div>

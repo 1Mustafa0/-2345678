@@ -22,6 +22,7 @@ import {
   LogOut,
   MessageSquareText,
   Mic,
+  MoreHorizontal,
   Pencil,
   Plus,
   RefreshCw,
@@ -38,12 +39,15 @@ import {
   listCloudCourses,
   listCloudLectures,
   loadCloudCheckpointChunks,
+  loadCloudPriorityBoard,
   migrateCloudPriorityBoard,
   renameCloudCourse,
   saveCloudCourse,
   saveCloudLecture,
   saveCloudLectureOrder,
+  stablePriorityBoardId,
   updateCloudLectureMeta,
+  type PriorityBoardState,
 } from '../lib/cloudStore';
 import { attachAudioChunked, uploadLectureChunked } from '../lib/chunkUpload';
 import {
@@ -230,6 +234,12 @@ export function HomeView({
 
   const [loadingList, setLoadingList] = useState(true);
   const [mobileComposerOpen, setMobileComposerOpen] = useState(false);
+  const [uploadModalOpen, setUploadModalOpen] = useState(false);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [openMenuLectureId, setOpenMenuLectureId] = useState<string | null>(null);
+  const [openMenuCourseName, setOpenMenuCourseName] = useState<string | null>(null);
+  const [coursePriorityBoards, setCoursePriorityBoards] = useState<Record<string, PriorityBoardState>>({});
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [driveDeleteTarget, setDriveDeleteTarget] = useState<LectureMeta | null>(null);
   const [alsoDeleteDriveCopy, setAlsoDeleteDriveCopy] = useState(true);
@@ -2284,81 +2294,251 @@ export function HomeView({
     routeDroppedFiles(e.dataTransfer.files, zone);
   };
 
+  // Load real saved priority boards per course (local cache + Firestore) so we NEVER show fake progress %
+  useEffect(() => {
+    if (loadingList || courses.length === 0) return;
+    let cancelled = false;
+    const localBoards: Record<string, PriorityBoardState> = {};
+    for (const c of courses) {
+      try {
+        const raw = window.localStorage.getItem(
+          `priority_board_${user?.uid || 'anon'}_${stablePriorityBoardId(c)}`
+        );
+        if (raw) {
+          const parsed = JSON.parse(raw) as Partial<PriorityBoardState>;
+          if (parsed && Array.isArray(parsed.c3)) {
+            localBoards[c] = {
+              pool: Array.isArray(parsed.pool) ? parsed.pool.filter((x): x is string => typeof x === 'string') : [],
+              c1: Array.isArray(parsed.c1) ? parsed.c1.filter((x): x is string => typeof x === 'string') : [],
+              c2: Array.isArray(parsed.c2) ? parsed.c2.filter((x): x is string => typeof x === 'string') : [],
+              c3: parsed.c3.filter((x): x is string => typeof x === 'string'),
+            };
+          }
+        }
+      } catch {
+        // ignore storage errors
+      }
+    }
+    if (Object.keys(localBoards).length > 0) {
+      setCoursePriorityBoards((prev) => ({ ...prev, ...localBoards }));
+    }
+    if (!user?.uid) return;
+    Promise.all(
+      courses.map((c) =>
+        loadCloudPriorityBoard(user.uid, c)
+          .then((b) => (b ? ([c, b] as const) : null))
+          .catch(() => null)
+      )
+    ).then((pairs) => {
+      if (cancelled) return;
+      const cloudMap: Record<string, PriorityBoardState> = {};
+      for (const p of pairs) {
+        if (p) cloudMap[p[0]] = p[1];
+      }
+      if (Object.keys(cloudMap).length > 0) {
+        setCoursePriorityBoards((prev) => ({ ...prev, ...cloudMap }));
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [loadingList, courses, user?.uid]);
+
+  // Close ⋯ menus and upload modal cleanly on Escape / outside click
+  useEffect(() => {
+    if (!openMenuLectureId && !openMenuCourseName && !uploadModalOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        if (openMenuLectureId) setOpenMenuLectureId(null);
+        else if (openMenuCourseName) setOpenMenuCourseName(null);
+        else if (uploadModalOpen) setUploadModalOpen(false);
+      }
+    };
+    const onDocClick = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (openMenuLectureId && !target?.closest('[data-lecture-menu]')) {
+        setOpenMenuLectureId(null);
+      }
+      if (openMenuCourseName && !target?.closest('[data-course-menu]')) {
+        setOpenMenuCourseName(null);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    document.addEventListener('click', onDocClick);
+    return () => {
+      window.removeEventListener('keydown', onKey);
+      document.removeEventListener('click', onDocClick);
+    };
+  }, [openMenuLectureId, openMenuCourseName, uploadModalOpen]);
+
+  useEffect(() => {
+    if (searchOpen) {
+      window.setTimeout(() => searchInputRef.current?.focus(), 40);
+    }
+  }, [searchOpen]);
+
+  // Auto-open upload modal if user drops a file anywhere on the page
+  const openUploadModal = useCallback((mode?: 'file' | 'record') => {
+    if (mode) setAudioInputMode(mode);
+    setMobileComposerOpen(true);
+    setUploadModalOpen(true);
+  }, []);
+
   const isGlobalSearchActive = searchQuery.trim().length >= 2;
+  const showSearchBar = searchOpen || searchQuery.length > 0 || isCoursePage;
   const showComposerBody =
-    mobileComposerOpen || lectures.length === 0 || draggingForm || Boolean(mediaFile || slidesFile);
+    uploadModalOpen || mobileComposerOpen || draggingForm || Boolean(mediaFile || slidesFile);
+
+  const COURSE_ACCENT_BARS = [
+    'bg-indigo-400',
+    'bg-rose-400',
+    'bg-emerald-400',
+    'bg-amber-400',
+  ];
 
   return (
-    <div className="mx-auto max-w-7xl px-4 py-5 pb-20 sm:px-6 lg:px-8">
-      {/* Clean single-row top header */}
-      <header className="mb-6 flex items-center justify-between gap-4 border-b border-slate-200/80 pb-4 dark:border-slate-800/80">
-        <div className="flex min-w-0 items-center gap-2.5 sm:gap-3">
+    <div className="mx-auto max-w-[1160px] overflow-x-clip px-4 py-4 pb-20 sm:px-6 sm:py-6">
+      {/* Responsive top header: 2 clean rows on mobile (zero overlap even when signed in), 1 single row on sm+ */}
+      <header className="mb-6 flex flex-wrap items-center justify-between gap-x-2 gap-y-2.5 border-b border-slate-200 pb-4 sm:flex-nowrap sm:gap-3 dark:border-slate-700/80">
+        <div className="order-1 flex min-w-0 flex-1 items-center gap-2 sm:flex-none sm:gap-3">
           {isCoursePage && (
             <button
               type="button"
               onClick={onBackToHome}
-              className="inline-flex min-h-[38px] shrink-0 cursor-pointer items-center gap-1.5 rounded-xl border border-slate-200/90 bg-white px-3 text-xs font-bold text-slate-700 transition hover:border-indigo-300 hover:bg-indigo-50/50 hover:text-indigo-700 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-200 dark:hover:border-indigo-700 dark:hover:bg-indigo-950/40 dark:hover:text-indigo-300"
+              className="inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center gap-1.5 rounded-[10px] border border-slate-200 bg-white px-2.5 text-xs font-semibold text-slate-700 transition hover:bg-slate-50 sm:px-3 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
             >
-              <ArrowRight className="h-4 w-4" />
-              <span>الرئيسية</span>
+              <ArrowRight className="h-4 w-4 shrink-0" />
+              <span className="hidden sm:inline">الرئيسية</span>
             </button>
           )}
           <button
             type="button"
             onClick={isCoursePage ? onBackToHome : undefined}
-            className={`flex min-w-0 items-center gap-3 text-right ${
+            className={`flex min-w-0 items-center gap-2 text-right sm:gap-2.5 ${
               isCoursePage ? 'cursor-pointer hover:opacity-85' : 'cursor-default'
             }`}
           >
             <img
-              src="/icon-192.png"
+              src="/icon.svg"
               alt="ملخص المحاضرات"
-              className="h-10 w-10 shrink-0 rounded-xl shadow-xs"
+              className="h-8 w-8 shrink-0 rounded-lg sm:h-9 sm:w-9"
             />
-            <h1 className="truncate text-lg font-bold tracking-tight text-slate-900 sm:text-xl dark:text-slate-50">
+            <h1 className="truncate text-base font-bold tracking-tight text-indigo-700 sm:whitespace-nowrap sm:text-xl dark:text-indigo-400">
               ملخص المحاضرات
             </h1>
           </button>
         </div>
-        <div className="flex shrink-0 items-center gap-2">
+
+        <div className="order-3 flex w-full items-center gap-2 sm:order-2 sm:mr-auto sm:w-auto">
+          <button
+            type="button"
+            onClick={() => setSearchOpen((v) => !v)}
+            aria-label="بحث في المحاضرات"
+            aria-expanded={showSearchBar}
+            className={`inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center gap-1.5 rounded-[10px] border px-3.5 text-sm font-semibold transition sm:px-4 ${
+              showSearchBar
+                ? 'border-indigo-400 bg-indigo-50 text-indigo-700 dark:border-indigo-400 dark:bg-indigo-950/50 dark:text-indigo-300'
+                : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800'
+            }`}
+          >
+            <Search className="h-4 w-4 shrink-0" />
+            <span>بحث</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => openUploadModal()}
+            className="inline-flex min-h-[44px] flex-1 cursor-pointer items-center justify-center gap-1.5 whitespace-nowrap rounded-[10px] bg-indigo-600 px-4 text-sm font-bold text-white transition hover:bg-indigo-700 sm:flex-none dark:bg-indigo-400 dark:text-slate-950 dark:hover:bg-indigo-300"
+          >
+            <Plus className="h-4 w-4 shrink-0" />
+            <span>محاضرة جديدة</span>
+          </button>
+        </div>
+
+        <div className="order-2 flex shrink-0 items-center gap-2 sm:order-3">
           {user && (
-            <div className="flex items-center gap-2 rounded-xl border border-slate-200/90 bg-white px-2 py-1 dark:border-slate-800 dark:bg-slate-900">
-              {user.photoURL ? (
-                <img
-                  src={user.photoURL}
-                  alt={user.displayName || 'الحساب'}
-                  referrerPolicy="no-referrer"
-                  className="h-7 w-7 rounded-full object-cover"
-                />
-              ) : (
-                <span className="flex h-7 w-7 items-center justify-center rounded-full bg-indigo-50 text-xs font-bold text-indigo-700 dark:bg-indigo-950 dark:text-indigo-300">
-                  {(user.displayName || user.email || 'U').slice(0, 1).toUpperCase()}
-                </span>
-              )}
-              <span className="hidden max-w-[130px] truncate text-xs font-semibold text-slate-700 sm:inline dark:text-slate-200">
-                {user.displayName || user.email?.split('@')[0]}
-              </span>
-              <button
-                type="button"
-                onClick={onSignOut}
-                title="تسجيل الخروج"
-                aria-label="تسجيل الخروج"
-                className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-lg text-slate-500 transition hover:bg-rose-50 hover:text-rose-600 dark:text-slate-400 dark:hover:bg-rose-950/40 dark:hover:text-rose-400"
-              >
-                <LogOut className="h-4 w-4" />
-              </button>
-            </div>
+            <button
+              type="button"
+              onClick={onSignOut}
+              title={`تسجيل الخروج (${user.displayName || user.email || ''})`}
+              aria-label="تسجيل الخروج"
+              className="flex h-11 w-11 shrink-0 cursor-pointer items-center justify-center rounded-[10px] border border-slate-200 bg-white text-slate-600 transition hover:border-rose-300 hover:bg-rose-50 hover:text-rose-600 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-rose-950/40 dark:hover:text-rose-400"
+            >
+              <LogOut className="h-4 w-4" />
+            </button>
           )}
-          <ThemeToggle theme={theme} onToggle={onToggleTheme} />
+
+          <div className="flex h-11 w-11 shrink-0 items-center justify-center [&_button]:h-11 [&_button]:w-11 [&_button]:rounded-[10px]">
+            <ThemeToggle theme={theme} onToggle={onToggleTheme} />
+          </div>
         </div>
       </header>
 
+      {/* Expandable Search Bar (matches quiet header button) */}
+      {showSearchBar && (
+        <div className="relative mb-5">
+          <Search className="pointer-events-none absolute top-1/2 right-3.5 h-4 w-4 -translate-y-1/2 text-slate-400" />
+          <input
+            ref={searchInputRef}
+            type="search"
+            dir="auto"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Escape') {
+                setSearchQuery('');
+                setSearchOpen(false);
+              }
+            }}
+            placeholder={
+              isCoursePage
+                ? `ابحث داخل محاضرات «\u2068${activeCourse}\u2069»…`
+                : 'ابحث في المحاضرات والملخصات…'
+            }
+            className="min-h-[44px] w-full rounded-[10px] border border-slate-200 bg-white py-2 pr-10 pl-11 text-sm text-slate-900 placeholder:text-slate-400 transition focus:border-indigo-500 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+          />
+          {(searchQuery || !isCoursePage) && (
+            <button
+              type="button"
+              aria-label="إغلاق البحث"
+              onClick={() => {
+                setSearchQuery('');
+                setSearchOpen(false);
+              }}
+              className="absolute top-1/2 left-1 flex h-10 w-10 -translate-y-1/2 cursor-pointer items-center justify-center rounded-lg text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* Compact inline bar if upload is active while modal is closed */}
+      {submitting && !uploadModalOpen && (
+        <button
+          type="button"
+          onClick={() => setUploadModalOpen(true)}
+          className="mb-5 flex min-h-[44px] w-full cursor-pointer items-center justify-between gap-3 rounded-xl border border-indigo-200 border-s-4 border-s-indigo-600 bg-indigo-50/70 px-4 py-2.5 text-right text-sm font-semibold text-indigo-800 transition hover:bg-indigo-50 dark:border-indigo-800/70 dark:border-s-indigo-400 dark:bg-slate-900 dark:text-indigo-200"
+        >
+          <span className="flex min-w-0 items-center gap-2">
+            <Loader2 className="h-4 w-4 shrink-0 animate-spin" />
+            <span className="truncate">
+              {msg || 'جاري رفع ومعالجة المحاضرة…'}
+              {typeof uploadPct === 'number' ? ` (${uploadPct}%)` : ''}
+            </span>
+          </span>
+          <span className="shrink-0 text-xs font-bold text-indigo-600 dark:text-indigo-400">
+            عرض التفاصيل
+          </span>
+        </button>
+      )}
+
       {/* Distinct Hero Banner: Standalone Course Page vs Home Library */}
       {isCoursePage && activeCourse ? (
-        <div className="mb-6 rounded-2xl border border-slate-200/90 bg-white p-5 sm:p-6 dark:border-slate-800 dark:bg-slate-900">
+        <div className="mb-6 rounded-xl border border-slate-200/90 bg-white p-5 sm:p-6 dark:border-slate-800 dark:bg-slate-900">
           <div className="flex flex-col gap-5 md:flex-row md:items-center md:justify-between">
             <div className="flex min-w-0 items-start gap-3.5">
-              <span className="flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl bg-indigo-50 text-indigo-600 dark:bg-indigo-950/70 dark:text-indigo-400">
+              <span className="flex h-12 w-12 shrink-0 items-center justify-center rounded-xl bg-indigo-50 text-indigo-600 dark:bg-indigo-950/70 dark:text-indigo-400">
                 <BookOpen className="h-6 w-6" />
               </span>
               <div className="min-w-0 flex-1">
@@ -2521,73 +2701,46 @@ export function HomeView({
             )}
           </div>
         </div>
-      ) : (
-        <div className="mb-6 flex flex-col gap-4 md:flex-row md:items-end md:justify-between">
-          <div className="min-w-0">
-            <h2 className="text-2xl font-bold tracking-tight text-slate-900 sm:text-[28px] dark:text-slate-50">
-              مكتبتك الدراسية
-            </h2>
-            <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">
-              اختار مادة لفتح صفحتها الخاصة، أو ارفع محاضرة جديدة من اللوحة الجانبية.
-            </p>
+      ) : !isGlobalSearchActive && !loadingList && homeStats.totalImportant > 0 ? (
+        <div className="mb-5 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-500 dark:text-slate-400">
+            <span>
+              <span className="font-num font-bold text-slate-800 dark:text-slate-100">
+                {homeStats.totalLectures}
+              </span>{' '}
+              محاضرة
+            </span>
+            <span>·</span>
+            <span>
+              <span className="font-num font-bold text-slate-800 dark:text-slate-100">
+                {homeStats.totalCourses}
+              </span>{' '}
+              مواد
+            </span>
+            {homeStats.totalSlides > 0 && (
+              <>
+                <span>·</span>
+                <span>
+                  <span className="font-num font-bold text-slate-800 dark:text-slate-100">
+                    {homeStats.totalSlides}
+                  </span>{' '}
+                  سلايد
+                </span>
+              </>
+            )}
           </div>
-
-          {!loadingList && homeStats.totalLectures > 0 && (
-            <dl className="flex flex-wrap items-center gap-x-6 gap-y-2 border-t border-slate-200/70 pt-3 md:border-t-0 md:pt-0 dark:border-slate-800/80">
-              <div>
-                <dt className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
-                  المحاضرات
-                </dt>
-                <dd className="font-num text-xl font-bold text-slate-900 dark:text-slate-50">
-                  {homeStats.totalLectures}
-                </dd>
-              </div>
-              <div className="h-7 w-px bg-slate-200/80 dark:bg-slate-800" aria-hidden="true" />
-              <div>
-                <dt className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
-                  المواد
-                </dt>
-                <dd className="font-num text-xl font-bold text-slate-900 dark:text-slate-50">
-                  {homeStats.totalCourses}
-                </dd>
-              </div>
-              {homeStats.totalSlides > 0 && (
-                <>
-                  <div className="h-7 w-px bg-slate-200/80 dark:bg-slate-800" aria-hidden="true" />
-                  <div>
-                    <dt className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
-                      السلايدات
-                    </dt>
-                    <dd className="font-num text-xl font-bold text-slate-900 dark:text-slate-50">
-                      {homeStats.totalSlides}
-                    </dd>
-                  </div>
-                </>
-              )}
-              {homeStats.totalImportant > 0 && (
-                <>
-                  <div className="h-7 w-px bg-slate-200/80 dark:bg-slate-800" aria-hidden="true" />
-                  <div>
-                    <button
-                      type="button"
-                      onClick={() => onOpenImportant(null)}
-                      className="group -m-1.5 cursor-pointer rounded-xl p-1.5 text-right transition hover:bg-amber-50/80 dark:hover:bg-amber-950/30"
-                      title="افتح صفحة كل النقاط المهمة ومعلومات الامتحان"
-                    >
-                      <dt className="text-[11px] font-medium text-slate-500 transition group-hover:text-amber-700 dark:text-slate-400 dark:group-hover:text-amber-300">
-                        نقاط مهمة ↗
-                      </dt>
-                      <dd className="font-num text-xl font-bold text-amber-600 dark:text-amber-400">
-                        {homeStats.totalImportant}
-                      </dd>
-                    </button>
-                  </div>
-                </>
-              )}
-            </dl>
-          )}
+          <button
+            type="button"
+            onClick={() => onOpenImportant(null)}
+            className="inline-flex min-h-[44px] cursor-pointer items-center gap-1.5 rounded-[10px] border border-amber-200 bg-amber-50/70 px-3.5 text-xs font-bold text-amber-800 transition hover:bg-amber-100 dark:border-amber-800/70 dark:bg-amber-950/35 dark:text-amber-300"
+            title="افتح صفحة كل النقاط المهمة ومعلومات الامتحان"
+          >
+            <Star className="h-3.5 w-3.5 fill-amber-400 text-amber-500" />
+            <span className="font-num">{homeStats.totalImportant}</span>
+            <span>نقاط مهمة</span>
+          </button>
         </div>
-      )}
+      ) : null}
 
       {isCoursePage && activeCourse && showAskCourse && (
         <AskCoursePanel
@@ -2615,9 +2768,18 @@ export function HomeView({
         </div>
       )}
 
-      {/* Main 2-column workspace: Composer sidebar + Library canvas */}
-      <div className="grid gap-6 lg:grid-cols-12 lg:items-start">
-        {/* Upload / Record Composer */}
+      {/* Existing Upload / Record Form kept mounted inside a modal opened by «+ محاضرة جديدة» */}
+      <div
+        className={
+          uploadModalOpen
+            ? 'fixed inset-0 z-50 flex items-end justify-center bg-slate-950/60 p-0 sm:items-center sm:p-4'
+            : 'hidden'
+        }
+        role={uploadModalOpen ? 'dialog' : undefined}
+        aria-modal={uploadModalOpen ? true : undefined}
+        aria-label="محاضرة جديدة"
+        onClick={() => setUploadModalOpen(false)}
+      >
         <form
           noValidate
           onSubmit={handleSubmit}
@@ -2625,65 +2787,63 @@ export function HomeView({
           onDragOver={handleFormDragOver}
           onDragLeave={handleFormDragLeave}
           onDrop={handleFormDrop}
-          className={`relative rounded-2xl border p-4 transition sm:p-5 lg:col-span-4 lg:sticky lg:top-6 dark:bg-slate-900 ${
+          onClick={(e) => e.stopPropagation()}
+          className={`relative max-h-[92vh] w-full max-w-lg overflow-y-auto rounded-t-xl border p-4 transition sm:rounded-xl sm:p-5 dark:bg-slate-900 ${
             draggingForm && !draggingMedia && !draggingSlides
-              ? 'border-indigo-500 bg-indigo-50/40 ring-2 ring-indigo-500/20 dark:border-indigo-400 dark:bg-indigo-950/20'
-              : 'border-slate-200/90 bg-white dark:border-slate-800'
+              ? 'border-indigo-500 bg-indigo-50/40 dark:border-indigo-400 dark:bg-indigo-950/20'
+              : 'border-slate-200 bg-white dark:border-slate-700'
           }`}
         >
-          {/* Mobile collapsible header */}
-          <div className="flex items-center justify-between gap-2 lg:mb-4">
-            <button
-              type="button"
-              onClick={() => setMobileComposerOpen((v) => !v)}
-              className="flex flex-1 cursor-pointer items-center gap-2 text-right lg:pointer-events-none lg:flex-initial lg:cursor-default"
-            >
-              <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-indigo-50 text-indigo-600 dark:bg-indigo-950/70 dark:text-indigo-400">
+          {/* Modal header */}
+          <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-indigo-50 text-indigo-600 dark:bg-indigo-950/70 dark:text-indigo-400">
                 <Plus className="h-4 w-4" />
               </span>
-              <span className="text-[15px] font-bold text-slate-900 dark:text-slate-100">
+              <span className="text-base font-bold text-slate-900 dark:text-slate-100">
                 محاضرة جديدة
               </span>
-              {lectures.length > 0 && (
-                <span className="mr-auto text-slate-400 lg:hidden">
-                  {showComposerBody ? (
-                    <ChevronUp className="h-4 w-4" />
-                  ) : (
-                    <ChevronDown className="h-4 w-4" />
-                  )}
-                </span>
-              )}
-            </button>
+            </div>
 
-            <div className={`${showComposerBody ? 'inline-flex' : 'hidden'} lg:inline-flex rounded-lg bg-slate-100 p-0.5 text-[11px] font-bold dark:bg-slate-800`}>
+            <div className="flex items-center gap-2">
+              <div className="inline-flex rounded-[10px] border border-slate-200 bg-slate-100 p-0.5 text-xs font-bold dark:border-slate-700 dark:bg-slate-800">
+                <button
+                  type="button"
+                  onClick={() => setAudioInputMode('file')}
+                  className={`inline-flex min-h-[38px] cursor-pointer items-center gap-1 whitespace-nowrap rounded-lg px-3 py-1 transition ${
+                    audioInputMode === 'file'
+                      ? 'bg-white text-indigo-700 dark:bg-slate-700 dark:text-slate-50'
+                      : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white'
+                  }`}
+                >
+                  <Upload className="h-3.5 w-3.5" />
+                  رفع ملف
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setAudioInputMode('record')}
+                  className={`inline-flex min-h-[38px] cursor-pointer items-center gap-1 whitespace-nowrap rounded-lg px-3 py-1 transition ${
+                    audioInputMode === 'record'
+                      ? 'bg-white text-indigo-700 dark:bg-slate-700 dark:text-slate-50'
+                      : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white'
+                  }`}
+                >
+                  <Mic className="h-3.5 w-3.5" />
+                  تسجيل
+                </button>
+              </div>
               <button
                 type="button"
-                onClick={() => setAudioInputMode('file')}
-                className={`inline-flex min-h-[30px] cursor-pointer items-center gap-1 whitespace-nowrap rounded-md px-2.5 py-1 transition ${
-                  audioInputMode === 'file'
-                    ? 'bg-white text-indigo-700 shadow-xs dark:bg-slate-700 dark:text-slate-50'
-                    : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white'
-                }`}
+                aria-label="إغلاق نافذة الرفع"
+                onClick={() => setUploadModalOpen(false)}
+                className="flex h-11 w-11 shrink-0 cursor-pointer items-center justify-center rounded-[10px] border border-slate-200 bg-white text-slate-600 transition hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300 dark:hover:bg-slate-700"
               >
-                <Upload className="h-3 w-3" />
-                رفع ملف
-              </button>
-              <button
-                type="button"
-                onClick={() => setAudioInputMode('record')}
-                className={`inline-flex min-h-[30px] cursor-pointer items-center gap-1 whitespace-nowrap rounded-md px-2.5 py-1 transition ${
-                  audioInputMode === 'record'
-                    ? 'bg-white text-indigo-700 shadow-xs dark:bg-slate-700 dark:text-slate-50'
-                    : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white'
-                }`}
-              >
-                <Mic className="h-3 w-3" />
-                تسجيل
+                <X className="h-4 w-4" />
               </button>
             </div>
           </div>
 
-          <div className={`${showComposerBody ? 'mt-4 block' : 'hidden'} space-y-3.5 lg:mt-0 lg:block`}>
+          <div className={`${showComposerBody ? 'block' : 'block'} space-y-3.5`}>
             <div>
               <label
                 htmlFor="title"
@@ -3125,291 +3285,305 @@ export function HomeView({
             </p>
           </div>
         </form>
+      </div>
 
-        {/* Library Canvas: Courses Cards + Recent Lectures on Home, or Scoped Lectures on Course Page */}
-        <section className="rounded-2xl border border-slate-200/90 bg-white p-4 sm:p-6 lg:col-span-8 dark:border-slate-800 dark:bg-slate-900">
-          <div className="mb-4 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-            <div className="flex items-baseline gap-2">
-              <h2 className="text-base font-bold text-slate-900 dark:text-slate-100">
-                {isCoursePage ? `محاضرات ${activeCourse}` : 'المواد والمكتبة'}
+      {/* Main full-width Library canvas matching reference */}
+      <div className="space-y-6">
+        {/* Courses Card Grid («موادي» — Home page only) */}
+        {!isCoursePage && !isGlobalSearchActive && (
+          <section>
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+              <h2 className="text-lg font-bold text-slate-900 sm:text-xl dark:text-slate-50">
+                موادي
               </h2>
-              <span className="font-num text-xs font-medium text-slate-500 dark:text-slate-400">
-                {isCoursePage ? filteredLectures.length : courses.length}
-              </span>
-            </div>
-
-            <div className="relative w-full sm:max-w-sm">
-              <Search className="pointer-events-none absolute top-1/2 right-3 h-4 w-4 -translate-y-1/2 text-slate-400" />
-              <input
-                type="search"
-                dir="auto"
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder={
-                  isCoursePage
-                    ? `ابحث داخل محاضرات «\u2068${activeCourse}\u2069»…`
-                    : 'ابحث في المحاضرات والملخصات…'
-                }
-                className="min-h-[40px] w-full rounded-xl border border-slate-200 bg-slate-50/70 py-2 pr-9 pl-9 text-sm text-slate-900 placeholder:text-slate-400 transition focus:border-indigo-500 focus:bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500/20 dark:border-slate-700 dark:bg-slate-800/70 dark:text-slate-100 dark:focus:bg-slate-800"
-              />
-              {searchQuery && (
+              {showAddCourse ? (
+                <div className="inline-flex flex-wrap items-center gap-1.5">
+                  <input
+                    type="text"
+                    autoFocus
+                    dir="auto"
+                    value={newCourseName}
+                    onChange={(e) => setNewCourseName(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        handleCreateCourse(newCourseName, false);
+                      } else if (e.key === 'Escape') {
+                        setShowAddCourse(false);
+                        setNewCourseName('');
+                      }
+                    }}
+                    placeholder="اسم المادة الجديدة…"
+                    maxLength={80}
+                    className="min-h-[44px] w-44 rounded-[10px] border border-indigo-400 bg-white px-3 text-sm text-slate-900 focus:outline-none dark:border-indigo-400 dark:bg-slate-900 dark:text-slate-100"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => handleCreateCourse(newCourseName, false)}
+                    className="min-h-[44px] cursor-pointer rounded-[10px] bg-indigo-600 px-4 text-sm font-bold text-white hover:bg-indigo-700 dark:bg-indigo-400 dark:text-slate-950"
+                  >
+                    إضافة
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowAddCourse(false);
+                      setNewCourseName('');
+                    }}
+                    className="min-h-[44px] cursor-pointer rounded-[10px] border border-slate-200 bg-white px-3.5 text-sm font-semibold text-slate-600 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300"
+                  >
+                    إلغاء
+                  </button>
+                </div>
+              ) : (
                 <button
                   type="button"
-                  aria-label="مسح البحث"
-                  onClick={() => setSearchQuery('')}
-                  className="absolute top-1/2 left-1.5 flex h-8 w-8 -translate-y-1/2 cursor-pointer items-center justify-center rounded-lg text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
+                  onClick={() => setShowAddCourse(true)}
+                  className="inline-flex min-h-[44px] shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-[10px] border border-slate-200 bg-white px-3.5 text-xs font-bold text-slate-700 transition hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
                 >
-                  <X className="h-4 w-4" />
+                  <Plus className="h-4 w-4" />
+                  مادة جديدة
                 </button>
+              )}
+            </div>
+
+            <div className="grid grid-cols-2 gap-2.5 sm:gap-3.5 lg:grid-cols-3">
+              {courses.map((c, cIdx) => {
+                const stats = courseStatsMap.get(c) || { lectures: 0, slides: 0, important: 0 };
+                const isDropHover = dropTargetCourse === c;
+                const isRenaming = renamingCourseTarget === c;
+                const isCourseMenuOpen = openMenuCourseName === c;
+                const accentBar = COURSE_ACCENT_BARS[cIdx % COURSE_ACCENT_BARS.length];
+                // Compute REAL mastery % only if this course has a saved priority board AND lectures
+                const savedBoard = coursePriorityBoards[c];
+                const courseLecIds = new Set(
+                  lectures.filter((l) => (l.course || DEFAULT_COURSE) === c).map((l) => l.id)
+                );
+                const hasRealProgress = Boolean(savedBoard && courseLecIds.size > 0);
+                const masteredInCourse = hasRealProgress
+                  ? savedBoard.c3.filter((id) => courseLecIds.has(id)).length
+                  : 0;
+                const masteryPct = hasRealProgress
+                  ? Math.round((masteredInCourse / courseLecIds.size) * 100)
+                  : 0;
+
+                if (isRenaming) {
+                  return (
+                    <div
+                      key={c}
+                      className="flex flex-col gap-2 rounded-xl border border-indigo-400 bg-white p-4 dark:border-indigo-400 dark:bg-slate-900"
+                    >
+                      <input
+                        type="text"
+                        autoFocus
+                        dir="auto"
+                        value={renamingCourseDraft}
+                        onChange={(e) => setRenamingCourseDraft(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            handleRenameCourse(c, renamingCourseDraft);
+                          } else if (e.key === 'Escape') {
+                            setRenamingCourseTarget(null);
+                            setRenamingCourseDraft('');
+                          }
+                        }}
+                        maxLength={80}
+                        aria-label="الاسم الجديد للمادة"
+                        className="min-h-[44px] w-full rounded-[10px] border border-indigo-400 bg-slate-50 px-3 text-sm font-bold text-slate-900 focus:outline-none dark:border-indigo-400 dark:bg-slate-800 dark:text-slate-100"
+                      />
+                      <div className="flex items-center justify-end gap-2">
+                        <button
+                          type="button"
+                          onClick={() => handleRenameCourse(c, renamingCourseDraft)}
+                          className="inline-flex min-h-[44px] cursor-pointer items-center gap-1 rounded-[10px] bg-indigo-600 px-4 text-xs font-bold text-white hover:bg-indigo-700 dark:bg-indigo-400 dark:text-slate-950"
+                        >
+                          <Check className="h-4 w-4" />
+                          حفظ
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setRenamingCourseTarget(null);
+                            setRenamingCourseDraft('');
+                          }}
+                          className="min-h-[44px] cursor-pointer rounded-[10px] border border-slate-200 bg-white px-3 text-xs font-semibold text-slate-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300"
+                        >
+                          إلغاء
+                        </button>
+                      </div>
+                    </div>
+                  );
+                }
+
+                return (
+                  <div
+                    key={c}
+                    onDragOver={(e) => {
+                      if (!draggedLectureId) return;
+                      e.preventDefault();
+                      e.dataTransfer.dropEffect = 'move';
+                      if (dropTargetCourse !== c) setDropTargetCourse(c);
+                    }}
+                    onDragLeave={() => {
+                      if (dropTargetCourse === c) setDropTargetCourse(null);
+                    }}
+                    onDrop={(e) => {
+                      if (!draggedLectureId) return;
+                      e.preventDefault();
+                      const lecId = draggedLectureId;
+                      clearLectureDragState();
+                      handleMoveLecture(lecId, c);
+                    }}
+                    className={`group relative rounded-xl border bg-white transition dark:bg-slate-900 ${
+                      isCourseMenuOpen ? 'z-30' : ''
+                    } ${
+                      isDropHover
+                        ? 'border-indigo-500 bg-indigo-50/60 dark:border-indigo-400 dark:bg-indigo-950/30'
+                        : draggedLectureId
+                        ? 'border-dashed border-indigo-400'
+                        : 'border-slate-200 hover:border-slate-300 dark:border-slate-700 dark:hover:border-slate-600'
+                    }`}
+                  >
+                    <div className={`h-[3px] w-full rounded-t-[11px] ${accentBar}`} aria-hidden="true" />
+                    <div className="flex flex-col gap-2 p-3 sm:gap-3 sm:p-4">
+                      <div className="flex items-start justify-between gap-1.5 sm:gap-2">
+                        <button
+                          type="button"
+                          onClick={() => onOpenCourse(c)}
+                          className="min-w-0 flex-1 cursor-pointer text-right"
+                        >
+                          <div
+                            dir="auto"
+                            className="break-words text-sm font-bold leading-snug text-slate-900 transition group-hover:text-indigo-600 sm:text-base dark:text-slate-50 dark:group-hover:text-indigo-400"
+                          >
+                            {c}
+                          </div>
+                          <div className="mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] text-slate-500 sm:mt-1 sm:text-xs dark:text-slate-400">
+                            <span>
+                              {stats.lectures === 1 ? (
+                                'محاضرة واحدة'
+                              ) : (
+                                <>
+                                  <span className="font-num font-semibold text-slate-700 dark:text-slate-300">
+                                    {stats.lectures}
+                                  </span>{' '}
+                                  محاضرات
+                                </>
+                              )}
+                            </span>
+                            {stats.important > 0 && (
+                              <span className="inline-flex items-center gap-1.5 whitespace-nowrap">
+                                <span aria-hidden="true">·</span>
+                                <span className="text-amber-700 dark:text-amber-400">
+                                  <span className="font-num font-semibold">{stats.important}</span> مهمة
+                                </span>
+                              </span>
+                            )}
+                          </div>
+                        </button>
+
+                        {c !== DEFAULT_COURSE && (
+                          <div className="relative shrink-0" data-course-menu>
+                            <button
+                              type="button"
+                              aria-label={`خيارات مادة ${c}`}
+                              aria-expanded={isCourseMenuOpen}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setOpenMenuLectureId(null);
+                                setOpenMenuCourseName((cur) => (cur === c ? null : c));
+                              }}
+                              className={`flex h-9 w-9 cursor-pointer items-center justify-center rounded-lg border text-slate-500 transition sm:h-10 sm:w-10 dark:text-slate-300 ${
+                                isCourseMenuOpen
+                                  ? 'border-indigo-400 bg-indigo-50 text-indigo-700 dark:border-indigo-400 dark:bg-indigo-950/50 dark:text-indigo-300'
+                                  : 'border-transparent hover:border-slate-200 hover:bg-slate-100 dark:hover:border-slate-700 dark:hover:bg-slate-800'
+                              }`}
+                            >
+                              <MoreHorizontal className="h-4 w-4" />
+                            </button>
+
+                            {isCourseMenuOpen && (
+                              <div
+                                onClick={(e) => e.stopPropagation()}
+                                className="absolute left-0 top-10 z-40 w-44 rounded-xl border border-slate-300 bg-white p-1.5 sm:top-11 dark:border-slate-600 dark:bg-slate-900"
+                              >
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setOpenMenuCourseName(null);
+                                    setRenamingCourseTarget(c);
+                                    setRenamingCourseDraft(c);
+                                  }}
+                                  className="flex min-h-[44px] w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 text-right text-xs font-semibold text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800"
+                                >
+                                  <Pencil className="h-4 w-4 shrink-0" />
+                                  <span>تعديل الاسم</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setOpenMenuCourseName(null);
+                                    handleDeleteCourse(c);
+                                  }}
+                                  className="flex min-h-[44px] w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 text-right text-xs font-semibold text-rose-600 hover:bg-rose-50 dark:text-rose-400 dark:hover:bg-rose-950/40"
+                                >
+                                  <Trash2 className="h-4 w-4 shrink-0" />
+                                  <span>حذف المادة</span>
+                                </button>
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </div>
+
+                      {hasRealProgress && (
+                        <button
+                          type="button"
+                          onClick={() => onOpenPriorities(c)}
+                          className="w-full cursor-pointer text-right"
+                          title="افتح ترتيب أولويات المادة"
+                        >
+                          <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-slate-700">
+                            <div
+                              className="h-full rounded-full bg-emerald-500 transition-all duration-300 dark:bg-emerald-400"
+                              style={{ width: `${masteryPct}%` }}
+                            />
+                          </div>
+                          <div className="mt-1 text-[11px] font-medium text-slate-500 sm:mt-1.5 dark:text-slate-400">
+                            ذاكرت <span className="font-num font-semibold">{masteryPct}%</span>
+                          </div>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </section>
+        )}
+
+        {/* Recent Lectures / Course Lectures / Search Results Container */}
+        <section className="rounded-xl border border-slate-200 bg-white dark:border-slate-700 dark:bg-slate-900">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200/80 px-4 py-3.5 sm:px-5 dark:border-slate-700/70">
+            <div className="flex items-baseline gap-2">
+              <h2 className="text-base font-bold text-slate-900 sm:text-lg dark:text-slate-50">
+                {isGlobalSearchActive
+                  ? 'نتائج البحث'
+                  : isCoursePage
+                  ? `محاضرات ${activeCourse}`
+                  : 'أحدث المحاضرات'}
+              </h2>
+              {!isGlobalSearchActive && (
+                <span className="font-num text-xs font-medium text-slate-500 dark:text-slate-400">
+                  {filteredLectures.length}
+                </span>
               )}
             </div>
           </div>
 
-          {/* Courses Card Grid (Home page only) */}
-          {!isCoursePage && !isGlobalSearchActive && (
-            <div className="mb-6 border-b border-slate-100 pb-6 dark:border-slate-800/80">
-              <div className="mb-3 flex items-center justify-between gap-2">
-                <span className="min-w-0 truncate text-xs font-bold text-slate-500 dark:text-slate-400">
-                  اختر مادة لفتح صفحتها المنفصلة
-                </span>
-                {showAddCourse ? (
-                  <div className="inline-flex flex-wrap items-center gap-1.5">
-                    <input
-                      type="text"
-                      autoFocus
-                      value={newCourseName}
-                      onChange={(e) => setNewCourseName(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter') {
-                          e.preventDefault();
-                          handleCreateCourse(newCourseName, false);
-                        } else if (e.key === 'Escape') {
-                          setShowAddCourse(false);
-                          setNewCourseName('');
-                        }
-                      }}
-                      placeholder="اسم المادة الجديدة…"
-                      maxLength={80}
-                      className="min-h-[34px] w-40 rounded-lg border border-indigo-300 bg-white px-2.5 py-1 text-xs text-slate-900 focus:outline-none dark:border-indigo-700 dark:bg-slate-800 dark:text-slate-100"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => handleCreateCourse(newCourseName, false)}
-                      className="min-h-[34px] cursor-pointer rounded-lg bg-indigo-600 px-3 text-xs font-bold text-white hover:bg-indigo-700"
-                    >
-                      إضافة
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setShowAddCourse(false);
-                        setNewCourseName('');
-                      }}
-                      className="min-h-[34px] cursor-pointer rounded-lg bg-slate-100 px-2.5 text-xs font-semibold text-slate-600 dark:bg-slate-800 dark:text-slate-300"
-                    >
-                      إلغاء
-                    </button>
-                  </div>
-                ) : (
-                  <button
-                    type="button"
-                    onClick={() => setShowAddCourse(true)}
-                    className="inline-flex min-h-[34px] shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-lg bg-indigo-50 px-3 text-xs font-bold text-indigo-700 transition hover:bg-indigo-100 dark:bg-indigo-950/60 dark:text-indigo-300 dark:hover:bg-indigo-950"
-                  >
-                    <Plus className="h-3.5 w-3.5" />
-                    مادة جديدة
-                  </button>
-                )}
-              </div>
+          <div className="px-4 py-2 sm:px-5">
 
-              <div
-                className={`grid gap-3 sm:grid-cols-2 ${
-                  courses.length >= 3 ? 'xl:grid-cols-3' : ''
-                }`}
-              >
-                {courses.map((c) => {
-                  const stats = courseStatsMap.get(c) || { lectures: 0, slides: 0, important: 0 };
-                  const isDropHover = dropTargetCourse === c;
-                  const isRenaming = renamingCourseTarget === c;
-
-                  if (isRenaming) {
-                    return (
-                      <div
-                        key={c}
-                        className="flex flex-col gap-2 rounded-xl border border-indigo-400 bg-indigo-50/30 p-3.5 dark:border-indigo-600 dark:bg-indigo-950/20"
-                      >
-                        <input
-                          type="text"
-                          autoFocus
-                          dir="auto"
-                          value={renamingCourseDraft}
-                          onChange={(e) => setRenamingCourseDraft(e.target.value)}
-                          onKeyDown={(e) => {
-                            if (e.key === 'Enter') {
-                              e.preventDefault();
-                              handleRenameCourse(c, renamingCourseDraft);
-                            } else if (e.key === 'Escape') {
-                              setRenamingCourseTarget(null);
-                              setRenamingCourseDraft('');
-                            }
-                          }}
-                          maxLength={80}
-                          aria-label="الاسم الجديد للمادة"
-                          className="min-h-[36px] w-full rounded-lg border border-indigo-300 bg-white px-2.5 py-1 text-sm font-bold text-slate-900 focus:outline-none dark:border-indigo-700 dark:bg-slate-800 dark:text-slate-100"
-                        />
-                        <div className="flex items-center justify-end gap-1.5">
-                          <button
-                            type="button"
-                            onClick={() => handleRenameCourse(c, renamingCourseDraft)}
-                            className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-indigo-600 px-3 py-1 text-xs font-bold text-white hover:bg-indigo-700"
-                          >
-                            <Check className="h-3.5 w-3.5" />
-                            حفظ
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setRenamingCourseTarget(null);
-                              setRenamingCourseDraft('');
-                            }}
-                            className="cursor-pointer rounded-lg bg-slate-100 px-2.5 py-1 text-xs font-semibold text-slate-600 hover:bg-slate-200 dark:bg-slate-800 dark:text-slate-300"
-                          >
-                            إلغاء
-                          </button>
-                        </div>
-                      </div>
-                    );
-                  }
-
-                  return (
-                    <div
-                      key={c}
-                      onDragOver={(e) => {
-                        if (!draggedLectureId) return;
-                        e.preventDefault();
-                        e.dataTransfer.dropEffect = 'move';
-                        if (dropTargetCourse !== c) setDropTargetCourse(c);
-                      }}
-                      onDragLeave={() => {
-                        if (dropTargetCourse === c) setDropTargetCourse(null);
-                      }}
-                      onDrop={(e) => {
-                        if (!draggedLectureId) return;
-                        e.preventDefault();
-                        const lecId = draggedLectureId;
-                        clearLectureDragState();
-                        handleMoveLecture(lecId, c);
-                      }}
-                      className={`group relative flex flex-col justify-between gap-3 rounded-xl border p-4 transition ${
-                        isDropHover
-                          ? 'scale-[1.01] border-indigo-500 bg-indigo-50/70 ring-2 ring-indigo-500/20 dark:border-indigo-400 dark:bg-indigo-950/40'
-                          : draggedLectureId
-                          ? 'border-dashed border-indigo-300 bg-indigo-50/30 dark:border-indigo-700 dark:bg-indigo-950/20'
-                          : 'border-slate-200/90 bg-slate-50/60 hover:border-indigo-300 hover:bg-white dark:border-slate-800 dark:bg-slate-800/40 dark:hover:border-indigo-700 dark:hover:bg-slate-800/70'
-                      }`}
-                    >
-                      <button
-                        type="button"
-                        onClick={() => onOpenCourse(c)}
-                        className="flex w-full min-w-0 cursor-pointer items-center gap-2.5 text-right"
-                      >
-                        <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-indigo-50 text-indigo-600 transition group-hover:bg-indigo-600 group-hover:text-white dark:bg-indigo-950/70 dark:text-indigo-400">
-                          <BookOpen className="h-4 w-4" />
-                        </span>
-                        <span
-                          dir="auto"
-                          className="min-w-0 flex-1 text-sm font-bold leading-snug text-slate-900 transition group-hover:text-indigo-600 dark:text-slate-100 dark:group-hover:text-indigo-400"
-                        >
-                          {c}
-                        </span>
-                      </button>
-
-                      <div className="flex items-center justify-between gap-2 border-t border-slate-200/70 pt-2.5 dark:border-slate-700/60">
-                        <button
-                          type="button"
-                          onClick={() => onOpenCourse(c)}
-                          className="flex min-w-0 flex-1 cursor-pointer flex-wrap items-center gap-x-3 gap-y-1 text-right text-xs"
-                        >
-                          <span className="text-slate-500 dark:text-slate-400">
-                            <span className="font-num font-bold text-slate-900 dark:text-slate-100">
-                              {stats.lectures}
-                            </span>{' '}
-                            محاضرة
-                          </span>
-                          <span className="text-slate-500 dark:text-slate-400">
-                            <span className="font-num font-bold text-slate-900 dark:text-slate-100">
-                              {stats.slides}
-                            </span>{' '}
-                            سلايد
-                          </span>
-                          <span
-                            className={
-                              stats.important > 0
-                                ? 'text-amber-600 dark:text-amber-400'
-                                : 'text-slate-500 dark:text-slate-400'
-                            }
-                          >
-                            <span className="font-num font-bold">{stats.important}</span> مهمة
-                          </span>
-                        </button>
-
-                        <div className="flex shrink-0 items-center gap-0.5">
-                          {c !== DEFAULT_COURSE && (
-                            <>
-                              <button
-                                type="button"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  setRenamingCourseTarget(c);
-                                  setRenamingCourseDraft(c);
-                                }}
-                                aria-label="تعديل اسم المادة"
-                                title="تعديل اسم المادة"
-                                className="cursor-pointer rounded-md p-1 text-slate-400 transition hover:bg-indigo-50 hover:text-indigo-600 dark:hover:bg-indigo-950/50 dark:hover:text-indigo-300"
-                              >
-                                <Pencil className="h-3.5 w-3.5" />
-                              </button>
-                              <button
-                                type="button"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  handleDeleteCourse(c);
-                                }}
-                                aria-label="حذف المادة"
-                                title="حذف المادة (المحاضرات هتتنقل لعام)"
-                                className="cursor-pointer rounded-md p-1 text-slate-400 transition hover:bg-rose-50 hover:text-rose-600 dark:hover:bg-rose-950/50 dark:hover:text-rose-400"
-                              >
-                                <Trash2 className="h-3.5 w-3.5" />
-                              </button>
-                            </>
-                          )}
-                          <button
-                            type="button"
-                            onClick={() => onOpenCourse(c)}
-                            aria-label={`فتح صفحة ${c}`}
-                            className="cursor-pointer rounded-md p-1 text-slate-400 transition group-hover:text-indigo-600 dark:group-hover:text-indigo-400"
-                          >
-                            <ChevronLeft className="h-4 w-4" />
-                          </button>
-                        </div>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
-          )}
-
-          {!isCoursePage && !isGlobalSearchActive && filteredLectures.length > 0 && (
-            <div className="mb-3 flex items-baseline gap-2">
-              <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">
-                أحدث المحاضرات
-              </h3>
-              <span className="font-num text-xs font-medium text-slate-500 dark:text-slate-400">
-                {filteredLectures.length}
-              </span>
-            </div>
-          )}
 
           {user?.uid && !isGlobalSearchActive && (
             <div
@@ -3599,7 +3773,7 @@ export function HomeView({
             </div>
           ) : filteredLectures.length === 0 ? (
             <div className="flex flex-col items-center justify-center rounded-xl bg-slate-50/70 px-4 py-12 text-center dark:bg-slate-800/30">
-              <div className="mb-3 flex h-12 w-12 items-center justify-center rounded-2xl bg-indigo-50 text-indigo-600 dark:bg-indigo-950/60 dark:text-indigo-400">
+              <div className="mb-3 flex h-12 w-12 items-center justify-center rounded-xl bg-indigo-50 text-indigo-600 dark:bg-indigo-950/60 dark:text-indigo-400">
                 <BookOpen className="h-6 w-6" />
               </div>
               <p className="text-sm font-bold text-slate-800 dark:text-slate-100">
@@ -3617,52 +3791,46 @@ export function HomeView({
             </div>
           ) : (
             <div>
-              {filteredLectures.length > 1 && (
-                <p className="mb-1.5 flex items-center gap-1.5 text-[11px] text-slate-400 dark:text-slate-500">
-                  <GripVertical className="h-3.5 w-3.5" />
-                  <span>
-                    {isCoursePage
-                      ? 'اسحب المحاضرة لإعادة ترتيبها داخل المادة.'
-                      : 'اسحب المحاضرة لإعادة الترتيب أو نقلها لمادة تانية.'}
-                  </span>
-                </p>
-              )}
-              <ul className="divide-y divide-slate-100 dark:divide-slate-800/80">
+              <ul className="divide-y divide-slate-200/80 dark:divide-slate-700/70">
                 {filteredLectures.map((lec) => {
                   const hasLocalAudio = localMediaIds.audioIds.has(lec.id);
                   const hasLocalSlides = localMediaIds.slideIds.has(lec.id);
-                  const statusTextClasses =
-                    lec.status === 'done'
-                      ? 'text-emerald-700 dark:text-emerald-400'
-                      : lec.status === 'failed'
-                      ? 'text-rose-600 dark:text-rose-400'
-                      : 'text-indigo-600 dark:text-indigo-400';
-
-                  const SourceIcon =
-                    lec.slidesSourceType === 'video'
-                      ? Film
-                      : lec.hasAudio === false
-                      ? FileText
-                      : FileAudio;
-                  const sourceIconTint =
-                    lec.status === 'failed'
-                      ? 'bg-rose-50 text-rose-600 dark:bg-rose-950/50 dark:text-rose-400'
-                      : lec.slidesSourceType === 'video'
-                      ? 'bg-indigo-50 text-indigo-600 dark:bg-indigo-950/60 dark:text-indigo-400'
-                      : lec.hasAudio === false
-                      ? 'bg-amber-50 text-amber-700 dark:bg-amber-950/50 dark:text-amber-400'
-                      : 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300';
-
+                  const orphaned = isOrphanedProcessing(lec);
+                  const resumeLabel = resumingMap[lec.id];
+                  const isMenuOpen = openMenuLectureId === lec.id;
                   const isDragging = draggedLectureId === lec.id;
                   const isDropTarget =
                     dropTargetLectureId === lec.id &&
                     draggedLectureId !== null &&
                     draggedLectureId !== lec.id;
 
+                  // Single clear status per lecture card (matching reference)
+                  const audioMissing =
+                    lec.hasAudio !== false &&
+                    Boolean(user?.uid) &&
+                    !lec.driveAudioFileId &&
+                    !hasLocalAudio;
+                  const slidesMissing =
+                    lec.hasSlides !== false &&
+                    Boolean(user?.uid) &&
+                    !lec.driveSlidesFileId &&
+                    !hasLocalSlides;
+                  const audioFailed = Boolean(lec.driveAudioFileId && verifiedDriveMap[lec.driveAudioFileId] === false);
+                  const slidesFailed = Boolean(lec.driveSlidesFileId && verifiedDriveMap[lec.driveSlidesFileId] === false);
+                  const missingFile = audioMissing || slidesMissing || audioFailed || slidesFailed;
+
+                  const waitRem =
+                    typeof lec.rateLimitWaitUntil === 'number' &&
+                    lec.rateLimitWaitUntil > Date.now()
+                      ? Math.ceil((lec.rateLimitWaitUntil - Date.now()) / 1000)
+                      : 0;
+                  const waitingQuota =
+                    waitRem > 0 || (lec.stage || '').includes('مستني حد الاستخدام');
+
                   return (
                     <li
                       key={lec.id}
-                      draggable={confirmDeleteId !== lec.id && renamingLectureId !== lec.id}
+                      draggable={confirmDeleteId !== lec.id && renamingLectureId !== lec.id && !isMenuOpen}
                       onDragStart={(e) => {
                         setDraggedLectureId(lec.id);
                         e.dataTransfer.effectAllowed = 'move';
@@ -3697,467 +3865,346 @@ export function HomeView({
                         clearLectureDragState();
                         handleReorderLectures(src, lec.id, pos);
                       }}
-                      className={`group relative -mx-2 flex flex-col gap-2.5 rounded-xl px-2 py-3.5 transition sm:flex-row sm:items-center sm:justify-between ${
-                        isDragging
-                          ? 'bg-indigo-50/70 opacity-50 dark:bg-indigo-950/30'
-                          : 'hover:bg-slate-50/90 dark:hover:bg-slate-800/40'
+                      className={`group relative flex flex-wrap items-center justify-between gap-2 py-3.5 transition ${
+                        isDragging ? 'opacity-45' : ''
                       }`}
                     >
                       {isDropTarget && (
                         <div
                           aria-hidden="true"
-                          className={`pointer-events-none absolute right-2 left-2 z-10 h-0.5 rounded-full bg-indigo-500 ${
+                          className={`pointer-events-none absolute right-0 left-0 z-10 h-0.5 rounded-full bg-indigo-500 ${
                             dropPosition === 'before' ? 'top-0' : 'bottom-0'
                           }`}
                         />
                       )}
 
-                      <div className="flex min-w-0 flex-1 items-center gap-2.5">
-                        <span
-                          title={
-                            isCoursePage
-                              ? 'اسحب لإعادة ترتيب المحاضرة داخل المادة'
-                              : 'اسحب لترتيب المحاضرة أو نقلها لمادة تانية'
-                          }
-                          className="flex h-8 w-5 shrink-0 cursor-grab items-center justify-center rounded-md text-slate-300 transition hover:text-slate-500 active:cursor-grabbing dark:text-slate-600 dark:hover:text-slate-300"
-                        >
-                          <GripVertical className="h-4 w-4" />
-                        </span>
-
-                        <span
-                          aria-hidden="true"
-                          className={`hidden h-10 w-10 shrink-0 items-center justify-center rounded-xl sm:flex ${sourceIconTint}`}
-                        >
-                          <SourceIcon className="h-4 w-4" />
-                        </span>
-
-                        {renamingLectureId === lec.id ? (
-                          <div className="flex min-w-0 flex-1 items-center gap-1.5">
-                            <input
-                              type="text"
-                              autoFocus
-                              value={renamingLectureTitle}
-                              onChange={(e) => setRenamingLectureTitle(e.target.value)}
-                              onKeyDown={(e) => {
-                                if (e.key === 'Enter') {
-                                  e.preventDefault();
-                                  handleRenameLecture(lec.id, renamingLectureTitle);
-                                } else if (e.key === 'Escape') {
-                                  setRenamingLectureId(null);
-                                  setRenamingLectureTitle('');
-                                }
-                              }}
-                              maxLength={120}
-                              aria-label="الاسم الجديد للمحاضرة"
-                              className="min-h-[36px] min-w-0 flex-1 rounded-lg border border-indigo-400 bg-white px-2.5 py-1 text-sm font-semibold text-slate-900 focus:outline-none focus:ring-2 focus:ring-indigo-500/20 dark:border-indigo-600 dark:bg-slate-800 dark:text-slate-100"
-                            />
-                            <button
-                              type="button"
-                              aria-label="حفظ اسم المحاضرة"
-                              onClick={() => handleRenameLecture(lec.id, renamingLectureTitle)}
-                              className="flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-lg bg-indigo-600 text-white hover:bg-indigo-700"
-                            >
-                              <Check className="h-4 w-4" />
-                            </button>
-                            <button
-                              type="button"
-                              aria-label="إلغاء تغيير الاسم"
-                              onClick={() => {
+                      {renamingLectureId === lec.id ? (
+                        <div className="flex min-w-0 flex-1 items-center gap-2">
+                          <input
+                            type="text"
+                            autoFocus
+                            dir="auto"
+                            value={renamingLectureTitle}
+                            onChange={(e) => setRenamingLectureTitle(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') {
+                                e.preventDefault();
+                                handleRenameLecture(lec.id, renamingLectureTitle);
+                              } else if (e.key === 'Escape') {
                                 setRenamingLectureId(null);
                                 setRenamingLectureTitle('');
-                              }}
-                              className="flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-lg bg-slate-100 text-slate-600 hover:bg-slate-200 dark:bg-slate-800 dark:text-slate-300"
-                            >
-                              <X className="h-4 w-4" />
-                            </button>
-                          </div>
-                        ) : (
-                          <div className="flex min-w-0 flex-1 flex-col items-start">
-                          <button
-                            type="button"
-                            onClick={() => onOpenLecture(lec.id)}
-                            className="flex w-full min-w-0 cursor-pointer flex-col items-start text-right"
-                          >
-                            <span className="max-w-full truncate text-[15px] font-bold text-slate-900 transition group-hover:text-indigo-600 dark:text-slate-100 dark:group-hover:text-indigo-400">
-                              {lec.title}
-                            </span>
-                            <span className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-500 dark:text-slate-400">
-                              <span className="inline-flex items-center gap-1">
-                                <Clock className="h-3 w-3 opacity-70" />
-                                {new Date(lec.createdAt).toLocaleDateString('ar-EG', {
-                                  day: 'numeric',
-                                  month: 'short',
-                                  hour: '2-digit',
-                                  minute: '2-digit',
-                                })}
-                              </span>
-                              {lec.slideCount ? (
-                                <span>
-                                  · <span className="font-num">{lec.slideCount}</span>{' '}
-                                  {lec.sectionMode === 'topics' ? 'محاور' : 'سلايد'}
-                                </span>
-                              ) : null}
-                              {lec.slidesSourceType === 'pptx' ||
-                              lec.slidesSourceType === 'ppt' ? (
-                                <span className="text-indigo-600 dark:text-indigo-400">
-                                  · {lec.slidesSourceType === 'pptx' ? 'PowerPoint' : 'PPT'}
-                                </span>
-                              ) : lec.slidesSourceType === 'video' ? (
-                                <span className="inline-flex items-center gap-0.5 text-indigo-600 dark:text-indigo-400">
-                                  · <Film className="h-3 w-3" />
-                                  فيديو
-                                </span>
-                              ) : lec.hasSlides === false ? (
-                                <span>· صوت فقط</span>
-                              ) : lec.hasAudio === false ? (
-                                <span>· PDF فقط</span>
-                              ) : null}
-                              {lec.embeddedVideoCount && lec.embeddedVideoCount > 0 ? (
-                                <span className="inline-flex items-center gap-0.5 text-indigo-600 dark:text-indigo-400">
-                                  · <Film className="h-3 w-3" />
-                                  <span className="font-num">{lec.embeddedVideoCount}</span>
-                                </span>
-                              ) : null}
-                              {typeof lec.importantCount === 'number' && lec.importantCount > 0 ? (
-                                <span className="inline-flex items-center gap-0.5 text-amber-600 dark:text-amber-400">
-                                  · <Star className="h-3 w-3 fill-amber-400 text-amber-500" />
-                                  <span className="font-num">{lec.importantCount}</span> مهمة
-                                </span>
-                              ) : null}
-                              {lec.hasSummaries ? (
-                                <span className="inline-flex items-center gap-0.5 text-indigo-600 dark:text-indigo-400">
-                                  · <ListChecks className="h-3 w-3" />
-                                  ملخص
-                                </span>
-                              ) : null}
-                              {cloudBgSyncMap[lec.id] === 'syncing' ? (
-                                <span className="inline-flex items-center gap-0.5 text-indigo-600 dark:text-indigo-400">
-                                  · <Loader2 className="h-3 w-3 animate-spin" />
-                                  جاري حفظ التفريغ…
-                                </span>
-                              ) : cloudBgSyncMap[lec.id] === 'error' ? (
-                                <span className="inline-flex items-center gap-0.5 text-rose-600 dark:text-rose-400">
-                                  · <AlertCircle className="h-3 w-3" />
-                                  فشل حفظ التفريغ
-                                </span>
-                              ) : lec.driveAudioFileId ? (
-                                <span className="inline-flex items-center gap-0.5 text-emerald-700 dark:text-emerald-400">
-                                  · <Cloud className="h-3 w-3" />
-                                  Drive{lec.hasTranscript ? ' · تفريغ' : ''}
-                                </span>
-                              ) : lec.fromCloud ? (
-                                lec.hasTranscript ? (
-                                  <span className="inline-flex items-center gap-0.5 text-emerald-600 dark:text-emerald-400">
-                                    · <Cloud className="h-3 w-3" />
-                                    سحابي · تفريغ
-                                  </span>
-                                ) : (
-                                  <span className="inline-flex items-center gap-0.5 text-amber-700 dark:text-amber-400">
-                                    · <Cloud className="h-3 w-3" />
-                                    سحابي بلا تفريغ
-                                  </span>
-                                )
-                              ) : null}
-                              {lec.demo ? <span>· تجريبي</span> : null}
-                            </span>
-                            </button>
-                            {(lec.hasAudio !== false || lec.hasSlides !== false) && (
-                              <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[11px]">
-                                {lec.hasAudio !== false && (() => {
-                                  const audioSaved = Boolean(lec.driveAudioFileId && verifiedDriveMap[lec.driveAudioFileId] === true);
-                                  const audioFailed = Boolean(lec.driveAudioFileId && verifiedDriveMap[lec.driveAudioFileId] === false);
-                                  const audioUnverified = Boolean(lec.driveAudioFileId && verifiedDriveMap[lec.driveAudioFileId] === undefined);
-                                  const audioBusy = Boolean(reuploadingMap[`${lec.id}:audio`]);
-                                  return (
-                                    <span className="inline-flex items-center gap-1">
-                                      {audioSaved ? (
-                                        <span className="inline-flex items-center gap-1 rounded-md bg-emerald-50 px-2 py-0.5 font-semibold text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300">
-                                          <Cloud className="h-3 w-3" />
-                                          الصوت: محفوظ
-                                        </span>
-                                      ) : audioFailed ? (
-                                        <span className="inline-flex items-center gap-1 rounded-md bg-rose-50 px-2 py-0.5 font-semibold text-rose-700 dark:bg-rose-950/40 dark:text-rose-300">
-                                          <AlertCircle className="h-3 w-3" />
-                                          الصوت: فشل
-                                        </span>
-                                      ) : audioUnverified ? (
-                                        <span className="inline-flex items-center gap-1 rounded-md bg-amber-50 px-2 py-0.5 font-semibold text-amber-800 dark:bg-amber-950/40 dark:text-amber-300">
-                                          <Cloud className="h-3 w-3" />
-                                          الصوت: {driveConnected ? 'جاري التحقق…' : 'في Drive (اربط للعرض)'}
-                                        </span>
-                                      ) : hasLocalAudio ? (
-                                        <span className="inline-flex items-center gap-1 rounded-md bg-sky-50 px-2 py-0.5 font-semibold text-sky-700 dark:bg-sky-950/40 dark:text-sky-300">
-                                          <FileAudio className="h-3 w-3" />
-                                          الصوت: لسه (محلي)
-                                        </span>
-                                      ) : (
-                                        <span className="inline-flex items-center gap-1 rounded-md bg-amber-50 px-2 py-0.5 font-semibold text-amber-800 dark:bg-amber-950/40 dark:text-amber-300">
-                                          <AlertTriangle className="h-3 w-3" />
-                                          الصوت: لسه
-                                        </span>
-                                      )}
-                                      {!audioSaved && !audioUnverified && (
-                                        <button
-                                          type="button"
-                                          disabled={audioBusy}
-                                          onClick={(e) => {
-                                            e.stopPropagation();
-                                            startReuploadPicker(lec, 'audio');
-                                          }}
-                                          className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-indigo-200 bg-white px-2 py-0.5 text-[10px] font-bold text-indigo-700 transition hover:bg-indigo-50 disabled:opacity-50 dark:border-indigo-800/70 dark:bg-slate-900 dark:text-indigo-300 dark:hover:bg-indigo-950/40"
-                                        >
-                                          {audioBusy ? (
-                                            <Loader2 className="h-2.5 w-2.5 animate-spin" />
-                                          ) : (
-                                            <Upload className="h-2.5 w-2.5" />
-                                          )}
-                                          {audioBusy ? 'جاري الحفظ…' : 'ارفع الملف تاني'}
-                                        </button>
-                                      )}
-                                    </span>
-                                  );
-                                })()}
-                                {lec.hasSlides !== false && (() => {
-                                  const slidesSaved = Boolean(lec.driveSlidesFileId && verifiedDriveMap[lec.driveSlidesFileId] === true);
-                                  const slidesFailed = Boolean(lec.driveSlidesFileId && verifiedDriveMap[lec.driveSlidesFileId] === false);
-                                  const slidesUnverified = Boolean(lec.driveSlidesFileId && verifiedDriveMap[lec.driveSlidesFileId] === undefined);
-                                  const slidesBusy = Boolean(reuploadingMap[`${lec.id}:slides`]);
-                                  return (
-                                    <span className="inline-flex items-center gap-1">
-                                      {slidesSaved ? (
-                                        <span className="inline-flex items-center gap-1 rounded-md bg-emerald-50 px-2 py-0.5 font-semibold text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300">
-                                          <Cloud className="h-3 w-3" />
-                                          السلايدات: محفوظ
-                                        </span>
-                                      ) : slidesFailed ? (
-                                        <span className="inline-flex items-center gap-1 rounded-md bg-rose-50 px-2 py-0.5 font-semibold text-rose-700 dark:bg-rose-950/40 dark:text-rose-300">
-                                          <AlertCircle className="h-3 w-3" />
-                                          السلايدات: فشل
-                                        </span>
-                                      ) : slidesUnverified ? (
-                                        <>
-                                          <span className="inline-flex items-center gap-1 rounded-md bg-amber-50 px-2 py-0.5 font-semibold text-amber-800 dark:bg-amber-950/40 dark:text-amber-300">
-                                            <Cloud className="h-3 w-3" />
-                                            السلايدات: {driveConnected ? 'جاري التحقق…' : 'في Drive'}
-                                          </span>
-                                          {!driveConnected && (
-                                            <button
-                                              type="button"
-                                              disabled={syncingAllCloud}
-                                              onClick={(e) => {
-                                                e.stopPropagation();
-                                                void handleConnectAndSyncCloud();
-                                              }}
-                                              className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-indigo-200 bg-white px-2 py-0.5 text-[10px] font-bold text-indigo-700 transition hover:bg-indigo-50 disabled:opacity-50 dark:border-indigo-800/70 dark:bg-slate-900 dark:text-indigo-300 dark:hover:bg-indigo-950/40"
-                                            >
-                                              <Cloud className="h-2.5 w-2.5" />
-                                              اربط Drive لعرض السلايدات
-                                            </button>
-                                          )}
-                                        </>
-                                      ) : hasLocalSlides ? (
-                                        <span className="inline-flex items-center gap-1 rounded-md bg-sky-50 px-2 py-0.5 font-semibold text-sky-700 dark:bg-sky-950/40 dark:text-sky-300">
-                                          <FileText className="h-3 w-3" />
-                                          السلايدات: لسه (محلي)
-                                        </span>
-                                      ) : (
-                                        <span className="inline-flex items-center gap-1 rounded-md bg-amber-50 px-2 py-0.5 font-semibold text-amber-800 dark:bg-amber-950/40 dark:text-amber-300">
-                                          <AlertTriangle className="h-3 w-3" />
-                                          السلايدات: لسه
-                                        </span>
-                                      )}
-                                      {!slidesSaved && !slidesUnverified && (
-                                        <button
-                                          type="button"
-                                          disabled={slidesBusy}
-                                          onClick={(e) => {
-                                            e.stopPropagation();
-                                            startReuploadPicker(lec, 'slides');
-                                          }}
-                                          className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-indigo-200 bg-white px-2 py-0.5 text-[10px] font-bold text-indigo-700 transition hover:bg-indigo-50 disabled:opacity-50 dark:border-indigo-800/70 dark:bg-slate-900 dark:text-indigo-300 dark:hover:bg-indigo-950/40"
-                                        >
-                                          {slidesBusy ? (
-                                            <Loader2 className="h-2.5 w-2.5 animate-spin" />
-                                          ) : (
-                                            <Upload className="h-2.5 w-2.5" />
-                                          )}
-                                          {slidesBusy ? 'جاري الحفظ…' : 'ارفع الملف تاني'}
-                                        </button>
-                                      )}
-                                    </span>
-                                  );
-                                })()}
-                              </div>
-                            )}
-                          </div>
-                        )}
-                      </div>
-
-                      <div
-                        className="flex flex-wrap items-center gap-1.5 pr-7 sm:shrink-0 sm:flex-nowrap sm:pr-0"
-                        onDragStart={(e) => e.stopPropagation()}
-                      >
-
-                        <select
-                          aria-label="نقل لمادة"
-                          dir="auto"
-                          value={lec.course || DEFAULT_COURSE}
-                          onChange={(e) => handleMoveLecture(lec.id, e.target.value)}
-                          className="min-w-[144px] max-w-[196px] sm:max-w-[216px] cursor-pointer rounded-lg border border-slate-200/90 bg-white ps-2.5 pe-7 py-1.5 text-[11px] font-semibold text-slate-600 focus:border-indigo-400 focus:outline-none dark:border-slate-700/80 dark:bg-slate-800/80 dark:text-slate-300"
-                        >
-                          {renderCourseOptions()}
-                        </select>
-
-                        {(() => {
-                          const orphaned = isOrphanedProcessing(lec);
-                          const resumeLabel = resumingMap[lec.id];
-                          if (orphaned) {
-                            const canResumeDrive = Boolean(lec.driveAudioFileId || lec.driveSlidesFileId);
-                            return (
-                              <div className="flex flex-wrap items-center gap-1.5">
-                                <span className="inline-flex items-center gap-1 whitespace-nowrap rounded-md bg-amber-50 px-2 py-1 text-[11px] font-bold text-amber-800 dark:bg-amber-950/50 dark:text-amber-300">
-                                  <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
-                                  {resumeLabel || 'توقفت المعالجة'}
-                                </span>
-                                {canResumeDrive && (
-                                  <button
-                                    type="button"
-                                    disabled={Boolean(resumeLabel)}
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      handleResumeFromDrive(lec);
-                                    }}
-                                    className="inline-flex cursor-pointer items-center gap-1 whitespace-nowrap rounded-lg bg-indigo-600 px-2.5 py-1 text-[11px] font-bold text-white transition hover:bg-indigo-700 disabled:opacity-60"
-                                  >
-                                    {resumeLabel ? (
-                                      <Loader2 className="h-3 w-3 animate-spin" />
-                                    ) : (
-                                      <RefreshCw className="h-3 w-3" />
-                                    )}
-                                    {resumeLabel ? 'جاري…' : 'استكمل من Drive'}
-                                  </button>
-                                )}
-                              </div>
-                            );
-                          }
-                          return (
-                            <span
-                              className={`inline-flex items-center gap-1 whitespace-nowrap px-1.5 py-1 text-xs font-semibold ${statusTextClasses}`}
-                            >
-                              {lec.status === 'done' && <CheckCircle2 className="h-3.5 w-3.5" />}
-                              {lec.status === 'failed' && <AlertCircle className="h-3.5 w-3.5" />}
-                              {lec.status === 'processing' && (
-                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                              )}
-                              {lec.status === 'processing' ? (
-                                (() => {
-                                  const waitRem =
-                                    typeof lec.rateLimitWaitUntil === 'number' &&
-                                    lec.rateLimitWaitUntil > Date.now()
-                                      ? Math.ceil((lec.rateLimitWaitUntil - Date.now()) / 1000)
-                                      : 0;
-                                  const waitingQuota =
-                                    waitRem > 0 || (lec.stage || '').includes('مستني حد الاستخدام');
-                                  return (
-                                    <span
-                                      className={`inline-flex items-center gap-1.5 ${
-                                        waitingQuota ? 'text-amber-700 dark:text-amber-300' : ''
-                                      }`}
-                                    >
-                                      <span className="font-num">{lec.progress || 0}%</span>
-                                      {waitingQuota ? (
-                                        <span className="text-[10px] font-semibold">
-                                          · مستني حد الاستخدام
-                                          {waitRem > 0 ? ` (~${waitRem} ث)` : ''}
-                                        </span>
-                                      ) : (
-                                        <>
-                                          {typeof lec.elapsedSec === 'number' && lec.elapsedSec > 0 && (
-                                            <span dir="ltr" className="font-num text-[10px] font-medium text-indigo-700 dark:text-indigo-300">
-                                              · {Math.floor(lec.elapsedSec / 60)}:{String(lec.elapsedSec % 60).padStart(2, '0')}
-                                            </span>
-                                          )}
-                                          {lec.stage && (
-                                            <span className="hidden max-w-[140px] truncate text-[10px] font-medium text-indigo-600/85 sm:inline dark:text-indigo-300/85">
-                                              · {lec.stage}
-                                            </span>
-                                          )}
-                                        </>
-                                      )}
-                                    </span>
-                                  );
-                                })()
-                              ) : lec.status === 'done' && lec.summariesStatus === 'generating' ? (
-                                <span className="inline-flex items-center gap-1 text-indigo-700 dark:text-indigo-300">
-                                  <Loader2 className="h-3 w-3 animate-spin" />
-                                  <span>التفريغ جاهز · ملخصات</span>
-                                </span>
-                              ) : (
-                                <span>{STATUS_LABELS[lec.status]}</span>
-                              )}
-                            </span>
-                          );
-                        })()}
-
-                        {confirmDeleteId !== lec.id && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setRenamingLectureId(lec.id);
-                              setRenamingLectureTitle(lec.title);
+                              }
                             }}
-                            aria-label="تعديل اسم المحاضرة"
-                            title="تعديل اسم المحاضرة"
-                            className="cursor-pointer rounded-lg p-1.5 text-slate-400 transition hover:bg-indigo-50 hover:text-indigo-600 dark:hover:bg-indigo-950/40 dark:hover:text-indigo-400"
+                            maxLength={120}
+                            aria-label="الاسم الجديد للمحاضرة"
+                            className="min-h-[44px] min-w-0 flex-1 rounded-[10px] border border-indigo-400 bg-white px-3 text-sm font-semibold text-slate-900 focus:outline-none dark:border-indigo-400 dark:bg-slate-800 dark:text-slate-100"
+                          />
+                          <button
+                            type="button"
+                            aria-label="حفظ اسم المحاضرة"
+                            onClick={() => handleRenameLecture(lec.id, renamingLectureTitle)}
+                            className="flex h-11 w-11 shrink-0 cursor-pointer items-center justify-center rounded-[10px] bg-indigo-600 text-white hover:bg-indigo-700 dark:bg-indigo-400 dark:text-slate-950"
                           >
-                            <Pencil className="h-3.5 w-3.5" />
+                            <Check className="h-4 w-4" />
                           </button>
-                        )}
-
-                        {confirmDeleteId === lec.id ? (
-                          <div className="flex items-center gap-1">
+                          <button
+                            type="button"
+                            aria-label="إلغاء تغيير الاسم"
+                            onClick={() => {
+                              setRenamingLectureId(null);
+                              setRenamingLectureTitle('');
+                            }}
+                            className="flex h-11 w-11 shrink-0 cursor-pointer items-center justify-center rounded-[10px] border border-slate-200 bg-white text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300"
+                          >
+                            <X className="h-4 w-4" />
+                          </button>
+                        </div>
+                      ) : confirmDeleteId === lec.id ? (
+                        <div className="flex min-w-0 flex-1 flex-wrap items-center justify-between gap-2">
+                          <span dir="auto" className="min-w-0 text-sm font-semibold text-rose-700 dark:text-rose-400">
+                            حذف «{lec.title}»؟
+                          </span>
+                          <div className="flex shrink-0 items-center gap-2">
                             <button
                               type="button"
                               disabled={deletingId === lec.id}
                               onClick={() => handleDelete(lec.id)}
-                              className="cursor-pointer rounded-lg bg-rose-600 px-2.5 py-1 text-xs font-bold text-white hover:bg-rose-700 disabled:opacity-50"
+                              className="min-h-[44px] cursor-pointer rounded-[10px] bg-rose-600 px-4 text-xs font-bold text-white hover:bg-rose-700 disabled:opacity-50"
                             >
-                              {deletingId === lec.id ? 'بيمسح…' : 'تأكيد'}
+                              {deletingId === lec.id ? 'بيمسح…' : 'تأكيد الحذف'}
                             </button>
                             <button
                               type="button"
                               onClick={() => setConfirmDeleteId(null)}
-                              className="cursor-pointer rounded-lg bg-slate-100 px-2 py-1 text-xs font-semibold text-slate-600 hover:bg-slate-200 dark:bg-slate-800 dark:text-slate-300"
+                              className="min-h-[44px] cursor-pointer rounded-[10px] border border-slate-200 bg-white px-3.5 text-xs font-semibold text-slate-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300"
                             >
                               إلغاء
                             </button>
                           </div>
-                        ) : (
+                        </div>
+                      ) : (
+                        <>
                           <button
                             type="button"
-                            onClick={() => {
-                              if (lec.driveAudioFileId || lec.driveSlidesFileId) {
-                                setAlsoDeleteDriveCopy(true);
-                                setDriveDeleteTarget(lec);
-                              } else {
-                                setConfirmDeleteId(lec.id);
-                              }
-                            }}
-                            aria-label="حذف المحاضرة"
-                            className="cursor-pointer rounded-lg p-1.5 text-slate-400 transition hover:bg-rose-50 hover:text-rose-600 dark:hover:bg-rose-950/40 dark:hover:text-rose-400"
+                            onClick={() => onOpenLecture(lec.id)}
+                            className="flex min-w-0 flex-1 cursor-pointer flex-col items-start text-right"
                           >
-                            <Trash2 className="h-3.5 w-3.5" />
+                            <span
+                              dir="auto"
+                              className="w-full break-words text-[15px] font-bold leading-snug text-slate-900 transition group-hover:text-indigo-600 sm:text-base dark:text-slate-50 dark:group-hover:text-indigo-400"
+                            >
+                              {lec.title}
+                            </span>
+                            <span className="mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs text-slate-500 dark:text-slate-400">
+                              <span>{lec.course || DEFAULT_COURSE}</span>
+                              {typeof lec.importantCount === 'number' && lec.importantCount > 0 ? (
+                                <>
+                                  <span aria-hidden="true">·</span>
+                                  <span>
+                                    <span className="font-num">{lec.importantCount}</span> مهمة
+                                  </span>
+                                </>
+                              ) : lec.slideCount ? (
+                                <>
+                                  <span aria-hidden="true">·</span>
+                                  <span>
+                                    <span className="font-num">{lec.slideCount}</span>{' '}
+                                    {lec.sectionMode === 'topics' ? 'محاور' : 'سلايد'}
+                                  </span>
+                                </>
+                              ) : null}
+                            </span>
                           </button>
-                        )}
-                      </div>
 
-                      {lec.status === 'processing' && !isOrphanedProcessing(lec) && (
+                          <div className="flex shrink-0 items-center gap-2.5" data-lecture-menu>
+                            {/* Single clean status label */}
+                            {orphaned ? (
+                              <span className="inline-flex items-center gap-1 whitespace-nowrap text-xs font-semibold text-amber-700 dark:text-amber-400">
+                                <span aria-hidden="true">!</span>
+                                {resumeLabel ? 'جاري الاستكمال…' : 'توقفت'}
+                              </span>
+                            ) : lec.status === 'processing' ? (
+                              <span className="inline-flex items-center gap-1.5 whitespace-nowrap text-xs font-semibold text-amber-700 dark:text-amber-400">
+                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                {waitingQuota ? (
+                                  <span>
+                                    مستني الحد{waitRem > 0 ? ` ${waitRem}ث` : ''}
+                                  </span>
+                                ) : (
+                                  <span>
+                                    بتتجهز <span className="font-num">{lec.progress || 0}%</span>
+                                  </span>
+                                )}
+                              </span>
+                            ) : lec.status === 'failed' ? (
+                              <span className="inline-flex items-center gap-1 whitespace-nowrap text-xs font-semibold text-rose-600 dark:text-rose-400">
+                                <span aria-hidden="true">!</span>
+                                فشلت
+                              </span>
+                            ) : missingFile ? (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setOpenMenuCourseName(null);
+                                  setOpenMenuLectureId((cur) => (cur === lec.id ? null : lec.id));
+                                }}
+                                aria-label="ناقصها ملف — افتح خيارات الرفع والمزامنة"
+                                title="اضغط لرفع الملف تاني أو مزامنة الكل"
+                                className="inline-flex min-h-[44px] cursor-pointer items-center gap-1 whitespace-nowrap rounded-lg px-2 text-xs font-semibold text-rose-600 transition hover:bg-rose-50 dark:text-rose-400 dark:hover:bg-rose-950/40"
+                              >
+                                <span aria-hidden="true">!</span>
+                                ناقصها ملف
+                              </button>
+                            ) : (
+                              <span className="inline-flex items-center gap-1.5 whitespace-nowrap text-xs font-semibold text-emerald-600 dark:text-emerald-400">
+                                <span className="h-1.5 w-1.5 rounded-full bg-current" aria-hidden="true" />
+                                جاهزة
+                              </span>
+                            )}
+
+                            {/* «⋯» overflow menu housing Move / Rename / Drive / Delete */}
+                            <div className="relative">
+                              <button
+                                type="button"
+                                aria-label={`خيارات محاضرة ${lec.title}`}
+                                aria-expanded={isMenuOpen}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setOpenMenuLectureId((cur) => (cur === lec.id ? null : lec.id));
+                                }}
+                                className={`flex h-11 w-11 cursor-pointer items-center justify-center rounded-[10px] border text-slate-500 transition dark:text-slate-300 ${
+                                  isMenuOpen
+                                    ? 'border-indigo-400 bg-indigo-50 text-indigo-700 dark:border-indigo-400 dark:bg-indigo-950/50 dark:text-indigo-300'
+                                    : 'border-slate-200 bg-slate-50 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-950 dark:hover:bg-slate-800'
+                                }`}
+                              >
+                                <MoreHorizontal className="h-4 w-4" />
+                              </button>
+
+                              {isMenuOpen && (
+                                <div
+                                  onClick={(e) => e.stopPropagation()}
+                                  className="absolute left-0 top-12 z-40 w-64 max-w-[82vw] rounded-xl border border-slate-300 bg-white p-2 dark:border-slate-600 dark:bg-slate-900"
+                                >
+                                  <div className="mb-2 border-b border-slate-100 px-1 pb-2 dark:border-slate-800">
+                                    <label
+                                      htmlFor={`move-${lec.id}`}
+                                      className="mb-1 block text-[11px] font-semibold text-slate-500 dark:text-slate-400"
+                                    >
+                                      نقل لمادة
+                                    </label>
+                                    <div className="relative">
+                                      <select
+                                        id={`move-${lec.id}`}
+                                        dir="auto"
+                                        value={lec.course || DEFAULT_COURSE}
+                                        onChange={(e) => {
+                                          handleMoveLecture(lec.id, e.target.value);
+                                          setOpenMenuLectureId(null);
+                                        }}
+                                        className="min-h-[44px] w-full cursor-pointer appearance-none rounded-lg border border-slate-200 bg-slate-50 ps-3 pe-8 text-xs font-semibold text-slate-700 focus:border-indigo-400 focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                                      >
+                                        {renderCourseOptions()}
+                                      </select>
+                                      <ChevronDown className="pointer-events-none absolute top-1/2 left-2.5 h-4 w-4 -translate-y-1/2 text-slate-400" aria-hidden="true" />
+                                    </div>
+                                  </div>
+
+                                  {orphaned && Boolean(lec.driveAudioFileId || lec.driveSlidesFileId) && (
+                                    <button
+                                      type="button"
+                                      disabled={Boolean(resumeLabel)}
+                                      onClick={() => {
+                                        setOpenMenuLectureId(null);
+                                        handleResumeFromDrive(lec);
+                                      }}
+                                      className="flex min-h-[44px] w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 text-right text-xs font-semibold text-indigo-700 hover:bg-indigo-50 disabled:opacity-60 dark:text-indigo-300 dark:hover:bg-indigo-950/40"
+                                    >
+                                      <RefreshCw className="h-4 w-4 shrink-0" />
+                                      <span>{resumeLabel ? 'جاري الاستكمال…' : 'استكمل من Drive'}</span>
+                                    </button>
+                                  )}
+
+                                  {lec.hasAudio !== false && (() => {
+                                    const audioSaved = Boolean(lec.driveAudioFileId && verifiedDriveMap[lec.driveAudioFileId] === true);
+                                    const audioUnverified = Boolean(lec.driveAudioFileId && verifiedDriveMap[lec.driveAudioFileId] === undefined);
+                                    if (audioSaved || audioUnverified) return null;
+                                    const audioBusy = Boolean(reuploadingMap[`${lec.id}:audio`]);
+                                    return (
+                                      <button
+                                        type="button"
+                                        disabled={audioBusy}
+                                        onClick={() => {
+                                          setOpenMenuLectureId(null);
+                                          startReuploadPicker(lec, 'audio');
+                                        }}
+                                        className="flex min-h-[44px] w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 text-right text-xs font-semibold text-amber-800 hover:bg-amber-50 disabled:opacity-50 dark:text-amber-300 dark:hover:bg-amber-950/30"
+                                      >
+                                        <Upload className="h-4 w-4 shrink-0" />
+                                        <span>{audioBusy ? 'جاري رفع الصوت…' : 'ارفع الصوت تاني'}</span>
+                                      </button>
+                                    );
+                                  })()}
+
+                                  {lec.hasSlides !== false && (() => {
+                                    const slidesSaved = Boolean(lec.driveSlidesFileId && verifiedDriveMap[lec.driveSlidesFileId] === true);
+                                    const slidesUnverified = Boolean(lec.driveSlidesFileId && verifiedDriveMap[lec.driveSlidesFileId] === undefined);
+                                    if (slidesSaved) return null;
+                                    if (slidesUnverified && !driveConnected) {
+                                      return (
+                                        <button
+                                          type="button"
+                                          disabled={syncingAllCloud}
+                                          onClick={() => {
+                                            setOpenMenuLectureId(null);
+                                            void handleConnectAndSyncCloud();
+                                          }}
+                                          className="flex min-h-[44px] w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 text-right text-xs font-semibold text-indigo-700 hover:bg-indigo-50 disabled:opacity-50 dark:text-indigo-300 dark:hover:bg-indigo-950/40"
+                                        >
+                                          <Cloud className="h-4 w-4 shrink-0" />
+                                          <span>اربط Drive لعرض السلايدات</span>
+                                        </button>
+                                      );
+                                    }
+                                    if (slidesUnverified) return null;
+                                    const slidesBusy = Boolean(reuploadingMap[`${lec.id}:slides`]);
+                                    return (
+                                      <button
+                                        type="button"
+                                        disabled={slidesBusy}
+                                        onClick={() => {
+                                          setOpenMenuLectureId(null);
+                                          startReuploadPicker(lec, 'slides');
+                                        }}
+                                        className="flex min-h-[44px] w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 text-right text-xs font-semibold text-amber-800 hover:bg-amber-50 disabled:opacity-50 dark:text-amber-300 dark:hover:bg-amber-950/30"
+                                      >
+                                        <Upload className="h-4 w-4 shrink-0" />
+                                        <span>{slidesBusy ? 'جاري رفع السلايدات…' : 'ارفع السلايدات تاني'}</span>
+                                      </button>
+                                    );
+                                  })()}
+
+                                  {missingFile && (
+                                    <button
+                                      type="button"
+                                      disabled={syncingAllCloud}
+                                      onClick={() => {
+                                        setOpenMenuLectureId(null);
+                                        void handleConnectAndSyncCloud();
+                                      }}
+                                      className="flex min-h-[44px] w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 text-right text-xs font-semibold text-indigo-700 hover:bg-indigo-50 disabled:opacity-50 dark:text-indigo-300 dark:hover:bg-indigo-950/40"
+                                    >
+                                      <RefreshCw className={`h-4 w-4 shrink-0 ${syncingAllCloud ? 'animate-spin' : ''}`} />
+                                      <span>
+                                        {syncingAllCloud ? syncProgressText || 'جاري المزامنة…' : 'مزامنة الكل'}
+                                      </span>
+                                    </button>
+                                  )}
+
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setOpenMenuLectureId(null);
+                                      setRenamingLectureId(lec.id);
+                                      setRenamingLectureTitle(lec.title);
+                                    }}
+                                    className="flex min-h-[44px] w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 text-right text-xs font-semibold text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800"
+                                  >
+                                    <Pencil className="h-4 w-4 shrink-0" />
+                                    <span>تعديل الاسم</span>
+                                  </button>
+
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setOpenMenuLectureId(null);
+                                      if (lec.driveAudioFileId || lec.driveSlidesFileId) {
+                                        setAlsoDeleteDriveCopy(true);
+                                        setDriveDeleteTarget(lec);
+                                      } else {
+                                        setConfirmDeleteId(lec.id);
+                                      }
+                                    }}
+                                    className="flex min-h-[44px] w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 text-right text-xs font-semibold text-rose-600 hover:bg-rose-50 dark:text-rose-400 dark:hover:bg-rose-950/40"
+                                  >
+                                    <Trash2 className="h-4 w-4 shrink-0" />
+                                    <span>حذف المحاضرة</span>
+                                  </button>
+                                </div>
+                              )}
+                            </div>
+                          </div>
+                        </>
+                      )}
+
+                      {lec.status === 'processing' && !orphaned && (
                         <div
                           aria-hidden="true"
-                          className="absolute right-2 bottom-0 left-2 h-0.5 overflow-hidden rounded-full bg-indigo-100 dark:bg-indigo-950"
+                          className="absolute right-0 bottom-0 left-0 h-0.5 overflow-hidden bg-amber-100 dark:bg-amber-950/50"
                         >
                           <div
-                            className="h-full bg-indigo-500 transition-all duration-300"
+                            className="h-full bg-amber-500 transition-all duration-300 dark:bg-amber-400"
                             style={{ width: `${Math.max(4, Math.min(100, lec.progress || 0))}%` }}
                           />
                         </div>
@@ -4168,6 +4215,7 @@ export function HomeView({
               </ul>
             </div>
           )}
+          </div>
         </section>
       </div>
 
@@ -4178,7 +4226,7 @@ export function HomeView({
           aria-modal="true"
           aria-labelledby="drive-delete-title"
         >
-          <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-5 shadow-xl dark:border-slate-700 dark:bg-slate-900">
+          <div className="w-full max-w-md rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-700 dark:bg-slate-900">
             <h3
               id="drive-delete-title"
               className="text-base font-bold text-slate-900 dark:text-slate-50"
@@ -4264,7 +4312,7 @@ export function HomeView({
           onClick={() => setDriveSkipConfirmOpen(false)}
         >
           <div
-            className="w-full max-w-md rounded-2xl border border-amber-200 bg-white p-5 shadow-2xl dark:border-amber-800/70 dark:bg-slate-900"
+            className="w-full max-w-md rounded-xl border border-amber-200 bg-white p-5 dark:border-amber-800/70 dark:bg-slate-900"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-start gap-3">
@@ -4341,7 +4389,7 @@ export function HomeView({
           role="dialog"
           aria-modal="true"
         >
-          <div className="w-full max-w-md rounded-2xl border border-rose-200 bg-white p-5 shadow-2xl dark:border-rose-800/70 dark:bg-slate-900">
+          <div className="w-full max-w-md rounded-xl border border-rose-200 bg-white p-5 dark:border-rose-800/70 dark:bg-slate-900">
             <div className="flex items-start gap-3">
               <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-rose-100 text-rose-700 dark:bg-rose-950/60 dark:text-rose-300">
                 <AlertCircle className="h-5 w-5" />

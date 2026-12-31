@@ -68,7 +68,7 @@ export function QualityBadgeBar({
 
   return (
     <section
-      className={`mb-5 rounded-2xl border px-4 py-3 transition ${meta.ring} print:hidden`}
+      className={`mb-5 rounded-xl border px-4 py-3 transition ${meta.ring} print:hidden`}
     >
       <button
         type="button"

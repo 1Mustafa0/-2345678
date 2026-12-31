@@ -468,7 +468,7 @@ export function VoiceRecorder({ onRecorded, disabled }: VoiceRecorderProps) {
               state === 'recording'
                 ? 'bg-rose-600 text-white'
                 : requesting
-                ? 'bg-amber-500 text-white'
+                ? 'bg-amber-500 text-slate-950'
                 : 'bg-indigo-600 text-white'
             }`}
           >

@@ -125,14 +125,14 @@ export function StudyKitPanel({
 
   if (!studyKit) {
     return (
-      <section className="mb-5 rounded-2xl border border-indigo-200/80 bg-gradient-to-l from-indigo-50/80 to-white p-5 dark:border-indigo-900/60 dark:from-indigo-950/30 dark:to-slate-900 print:hidden">
+      <section className="mb-5 rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-700 dark:bg-slate-900 print:hidden">
         <div className="flex flex-wrap items-center justify-between gap-4">
           <div>
             <h2 className="flex items-center gap-2 text-base font-bold text-slate-900 dark:text-slate-100">
               <Sparkles className="h-5 w-5 text-indigo-600 dark:text-indigo-400" />
               <span>جاهز للمراجعة قبل الامتحان؟</span>
             </h2>
-            <p className="mt-1 text-sm text-slate-600 dark:text-slate-400">
+            <p dir="auto" className="mt-1 text-sm text-slate-600 dark:text-slate-400">
               ولّد أسئلة اختيار من متعدد (MCQ) مع الشرح وبطاقات مراجعة (Flashcards) من كلام الدكتور والسلايدات.
             </p>
           </div>
@@ -140,7 +140,7 @@ export function StudyKitPanel({
             type="button"
             disabled={generating}
             onClick={() => onGenerate(false)}
-            className="inline-flex cursor-pointer items-center gap-2 rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-bold text-white shadow-xs transition hover:bg-indigo-700 disabled:opacity-50"
+            className="inline-flex min-h-[44px] cursor-pointer items-center gap-2 rounded-[10px] bg-indigo-600 px-4 text-sm font-bold text-white transition hover:bg-indigo-700 disabled:opacity-50 dark:bg-indigo-400 dark:text-slate-950 dark:hover:bg-indigo-300"
           >
             {generating ? (
               <>
@@ -167,48 +167,48 @@ export function StudyKitPanel({
   const currentEntry = orderedCards[cardCursor];
 
   return (
-    <section className="mb-5 rounded-2xl border border-indigo-200/80 bg-white p-4 shadow-xs sm:p-5 dark:border-indigo-900/60 dark:bg-slate-900 print:hidden">
+    <section className="mb-5 rounded-xl border border-slate-200 bg-white p-4 sm:p-5 dark:border-slate-700 dark:bg-slate-900 print:hidden">
       <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
-        <div className="inline-flex rounded-xl bg-slate-100 p-1 text-xs font-bold dark:bg-slate-800">
+        <div className="inline-flex rounded-[10px] border border-slate-200 bg-slate-100 p-1 text-xs font-bold dark:border-slate-700 dark:bg-slate-800">
           <button
             type="button"
             onClick={() => setTab('quiz')}
-            className={`inline-flex cursor-pointer items-center gap-1.5 rounded-lg px-3 py-1.5 transition ${
+            className={`inline-flex min-h-[44px] cursor-pointer items-center gap-1.5 rounded-lg px-3 transition ${
               tab === 'quiz'
-                ? 'bg-white text-indigo-700 shadow-xs dark:bg-slate-700 dark:text-indigo-200'
-                : 'text-slate-600 dark:text-slate-300'
+                ? 'bg-white text-indigo-700 dark:bg-slate-900 dark:text-indigo-300'
+                : 'text-slate-600 hover:text-slate-900 dark:text-slate-300 dark:hover:text-slate-100'
             }`}
           >
             <HelpCircle className="h-3.5 w-3.5" />
-            أسئلة MCQ ({quiz.length})
+            أسئلة MCQ (<span className="font-num">{quiz.length}</span>)
           </button>
           <button
             type="button"
             onClick={() => setTab('flashcards')}
-            className={`inline-flex cursor-pointer items-center gap-1.5 rounded-lg px-3 py-1.5 transition ${
+            className={`inline-flex min-h-[44px] cursor-pointer items-center gap-1.5 rounded-lg px-3 transition ${
               tab === 'flashcards'
-                ? 'bg-white text-indigo-700 shadow-xs dark:bg-slate-700 dark:text-indigo-200'
-                : 'text-slate-600 dark:text-slate-300'
+                ? 'bg-white text-indigo-700 dark:bg-slate-900 dark:text-indigo-300'
+                : 'text-slate-600 hover:text-slate-900 dark:text-slate-300 dark:hover:text-slate-100'
             }`}
           >
             <Layers className="h-3.5 w-3.5" />
-            بطاقات المراجعة ({rawFlashcards.length})
+            بطاقات المراجعة (<span className="font-num">{rawFlashcards.length}</span>)
           </button>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           {tab === 'quiz' && answeredCount > 0 && (
-            <span className="rounded-lg bg-indigo-50 px-2.5 py-1 text-xs font-bold text-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-300">
-              النتيجة: {correctCount} / {answeredCount}
+            <span className="rounded-lg border border-indigo-200 bg-indigo-50 px-2.5 py-1.5 text-xs font-bold text-indigo-700 dark:border-indigo-800/60 dark:bg-indigo-950/50 dark:text-indigo-300">
+              النتيجة: <span className="font-num">{correctCount} / {answeredCount}</span>
             </span>
           )}
           {tab === 'quiz' && answeredCount > 0 && (
             <button
               type="button"
               onClick={() => setAnswers({})}
-              className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-slate-100 px-2.5 py-1 text-xs font-semibold text-slate-700 hover:bg-slate-200 dark:bg-slate-800 dark:text-slate-300"
+              className="inline-flex min-h-[44px] cursor-pointer items-center gap-1.5 rounded-[10px] border border-slate-200 bg-slate-50 px-3 text-xs font-semibold text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
             >
-              <RotateCcw className="h-3 w-3" />
+              <RotateCcw className="h-3.5 w-3.5" />
               إعادة الحل
             </button>
           )}
@@ -216,9 +216,9 @@ export function StudyKitPanel({
             <button
               type="button"
               onClick={() => downloadFlashcardsCsv(rawFlashcards, lectureTitle, unitLabel)}
-              className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-indigo-50 px-2.5 py-1 text-xs font-semibold text-indigo-700 hover:bg-indigo-100 dark:bg-indigo-950/60 dark:text-indigo-300"
+              className="inline-flex min-h-[44px] cursor-pointer items-center gap-1.5 rounded-[10px] border border-indigo-200 bg-indigo-50 px-3 text-xs font-semibold text-indigo-700 hover:bg-indigo-100 dark:border-indigo-800/60 dark:bg-indigo-950/50 dark:text-indigo-300"
             >
-              <Download className="h-3 w-3" />
+              <Download className="h-3.5 w-3.5" />
               تصدير Anki (CSV)
             </button>
           )}
@@ -233,12 +233,12 @@ export function StudyKitPanel({
               setMastered(new Set());
               onGenerate(true);
             }}
-            className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-slate-100 px-2.5 py-1 text-xs font-semibold text-slate-700 hover:bg-slate-200 disabled:opacity-50 dark:bg-slate-800 dark:text-slate-300"
+            className="inline-flex min-h-[44px] cursor-pointer items-center gap-1.5 rounded-[10px] border border-slate-200 bg-slate-50 px-3 text-xs font-semibold text-slate-700 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
           >
             {generating ? (
-              <Loader2 className="h-3 w-3 animate-spin" />
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
             ) : (
-              <RefreshCw className="h-3 w-3" />
+              <RefreshCw className="h-3.5 w-3.5" />
             )}
             أسئلة جديدة
           </button>
@@ -262,7 +262,7 @@ export function StudyKitPanel({
               return (
                 <div
                   key={qi}
-                  className="rounded-xl border border-slate-200 bg-slate-50/50 p-4 dark:border-slate-800 dark:bg-slate-800/30"
+                  className="rounded-xl border border-slate-200 bg-slate-50/50 p-4 dark:border-slate-700 dark:bg-slate-800/40"
                 >
                   <div className="mb-3 flex flex-wrap items-start justify-between gap-2">
                     <p
@@ -274,9 +274,9 @@ export function StudyKitPanel({
                     <button
                       type="button"
                       onClick={() => onJumpToSlide(q.slide)}
-                      className="shrink-0 cursor-pointer rounded-full bg-indigo-50 px-2 py-0.5 text-[11px] font-bold text-indigo-700 hover:bg-indigo-100 dark:bg-indigo-950/60 dark:text-indigo-300"
+                      className="min-h-[32px] shrink-0 cursor-pointer rounded-lg border border-indigo-200 bg-indigo-50 px-2.5 text-xs font-bold text-indigo-700 hover:bg-indigo-100 dark:border-indigo-800/60 dark:bg-indigo-950/50 dark:text-indigo-300"
                     >
-                      {unitLabel} {q.slide}
+                      {unitLabel} <span className="font-num">{q.slide}</span>
                     </button>
                   </div>
 
@@ -285,7 +285,7 @@ export function StudyKitPanel({
                       const isCorrect = oi === q.correctIndex;
                       const isSelected = chosen === oi;
                       let cls =
-                        'border-slate-200 bg-white text-slate-800 hover:border-indigo-300 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200';
+                        'border-slate-200 bg-white text-slate-800 hover:border-indigo-300 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:border-slate-500';
                       if (isAnswered) {
                         if (isCorrect) {
                           cls =
@@ -294,7 +294,7 @@ export function StudyKitPanel({
                           cls =
                             'border-rose-400 bg-rose-50 text-rose-900 dark:border-rose-600 dark:bg-rose-950/50 dark:text-rose-200';
                         } else {
-                          cls = 'border-slate-200 bg-white opacity-60 dark:border-slate-800 dark:bg-slate-900';
+                          cls = 'border-slate-200 bg-white opacity-60 dark:border-slate-700 dark:bg-slate-900';
                         }
                       }
                       return (
@@ -304,7 +304,7 @@ export function StudyKitPanel({
                           dir="auto"
                           disabled={isAnswered}
                           onClick={() => setAnswers((prev) => ({ ...prev, [qi]: oi }))}
-                          className={`flex cursor-pointer items-center justify-between gap-2 rounded-xl border px-3 py-2 text-right text-sm transition disabled:cursor-default ${cls}`}
+                          className={`flex min-h-[44px] cursor-pointer items-center justify-between gap-2 rounded-[10px] border px-3 py-2 text-right text-sm transition disabled:cursor-default ${cls}`}
                         >
                           <span>{opt}</span>
                           {isAnswered && isCorrect && (
@@ -340,25 +340,28 @@ export function StudyKitPanel({
             <p className="text-sm text-slate-500">لا توجد بطاقات متاحة حالياً.</p>
           ) : (
             <div className="mx-auto max-w-2xl">
-              <div className="mb-3 flex items-center justify-between text-xs font-semibold text-slate-500 dark:text-slate-400">
+              <div className="mb-3 flex flex-wrap items-center justify-between gap-2 text-xs font-semibold text-slate-500 dark:text-slate-400">
                 <span>
-                  بطاقة {cardCursor + 1} من {orderedCards.length} · متقن: {mastered.size}/
-                  {orderedCards.length}
+                  بطاقة <span className="font-num">{cardCursor + 1}</span> من{' '}
+                  <span className="font-num">{orderedCards.length}</span> · متقن:{' '}
+                  <span className="font-num">
+                    {mastered.size}/{orderedCards.length}
+                  </span>
                 </span>
                 <div className="flex items-center gap-2">
                   <button
                     type="button"
                     onClick={() => onJumpToSlide(currentEntry.card.slide)}
-                    className="cursor-pointer rounded-full bg-indigo-50 px-2.5 py-0.5 font-bold text-indigo-700 hover:bg-indigo-100 dark:bg-indigo-950/60 dark:text-indigo-300"
+                    className="min-h-[36px] cursor-pointer rounded-lg border border-indigo-200 bg-indigo-50 px-2.5 font-bold text-indigo-700 hover:bg-indigo-100 dark:border-indigo-800/60 dark:bg-indigo-950/50 dark:text-indigo-300"
                   >
-                    {unitLabel} {currentEntry.card.slide}
+                    {unitLabel} <span className="font-num">{currentEntry.card.slide}</span>
                   </button>
                   <button
                     type="button"
                     onClick={shuffleCards}
-                    className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-slate-100 px-2 py-1 text-slate-700 hover:bg-slate-200 dark:bg-slate-800 dark:text-slate-300"
+                    className="inline-flex min-h-[36px] cursor-pointer items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
                   >
-                    <Shuffle className="h-3 w-3" />
+                    <Shuffle className="h-3.5 w-3.5" />
                     خبط
                   </button>
                 </div>
@@ -367,13 +370,13 @@ export function StudyKitPanel({
               <button
                 type="button"
                 onClick={() => setFlipped((f) => !f)}
-                className={`flex min-h-[190px] w-full cursor-pointer flex-col items-center justify-center rounded-2xl border-2 p-6 text-center transition ${
+                className={`flex min-h-[190px] w-full cursor-pointer flex-col items-center justify-center rounded-xl border p-6 text-center transition ${
                   flipped
-                    ? 'border-indigo-400 bg-indigo-50/60 dark:border-indigo-500 dark:bg-indigo-950/40'
-                    : 'border-slate-200 bg-slate-50/80 hover:border-indigo-300 dark:border-slate-700 dark:bg-slate-800/50'
+                    ? 'border-indigo-400 bg-indigo-50/60 dark:border-indigo-400/70 dark:bg-indigo-950/35'
+                    : 'border-slate-200 bg-slate-50 hover:border-indigo-300 dark:border-slate-700 dark:bg-slate-800/50 dark:hover:border-slate-500'
                 }`}
               >
-                <span className="mb-2 text-[11px] font-bold uppercase tracking-wide text-indigo-600 dark:text-indigo-400">
+                <span className="mb-2 text-xs font-bold text-indigo-600 dark:text-indigo-400">
                   {flipped ? 'الإجابة' : 'السؤال (اضغط لإظهار الإجابة)'}
                 </span>
                 <p
@@ -392,7 +395,7 @@ export function StudyKitPanel({
                     setCardCursor((c) => Math.max(0, c - 1));
                     setFlipped(false);
                   }}
-                  className="inline-flex cursor-pointer items-center gap-1 rounded-xl bg-slate-100 px-3 py-2 text-xs font-bold text-slate-700 hover:bg-slate-200 disabled:opacity-40 dark:bg-slate-800 dark:text-slate-200"
+                  className="inline-flex min-h-[44px] cursor-pointer items-center gap-1 rounded-[10px] border border-slate-200 bg-slate-50 px-3.5 text-xs font-bold text-slate-700 hover:bg-slate-100 disabled:opacity-40 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
                 >
                   <ChevronRight className="h-4 w-4" />
                   السابقة
@@ -401,10 +404,10 @@ export function StudyKitPanel({
                 <button
                   type="button"
                   onClick={() => toggleMastered(currentEntry.originalIndex)}
-                  className={`inline-flex cursor-pointer items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-bold transition ${
+                  className={`inline-flex min-h-[44px] cursor-pointer items-center gap-1.5 rounded-[10px] border px-3.5 text-xs font-bold transition ${
                     mastered.has(currentEntry.originalIndex)
-                      ? 'bg-emerald-600 text-white'
-                      : 'bg-emerald-50 text-emerald-700 hover:bg-emerald-100 dark:bg-emerald-950/50 dark:text-emerald-300'
+                      ? 'border-emerald-600 bg-emerald-600 text-white dark:border-emerald-400 dark:bg-emerald-400 dark:text-slate-950'
+                      : 'border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100 dark:border-emerald-800/60 dark:bg-emerald-950/40 dark:text-emerald-300'
                   }`}
                 >
                   <CheckCircle2 className="h-4 w-4" />
@@ -418,7 +421,7 @@ export function StudyKitPanel({
                     setCardCursor((c) => Math.min(orderedCards.length - 1, c + 1));
                     setFlipped(false);
                   }}
-                  className="inline-flex cursor-pointer items-center gap-1 rounded-xl bg-indigo-600 px-3 py-2 text-xs font-bold text-white hover:bg-indigo-700 disabled:opacity-40"
+                  className="inline-flex min-h-[44px] cursor-pointer items-center gap-1 rounded-[10px] bg-indigo-600 px-3.5 text-xs font-bold text-white hover:bg-indigo-700 disabled:opacity-40 dark:bg-indigo-400 dark:text-slate-950 dark:hover:bg-indigo-300"
                 >
                   التالية
                   <ChevronLeft className="h-4 w-4" />

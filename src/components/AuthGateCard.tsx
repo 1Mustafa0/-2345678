@@ -22,9 +22,9 @@ export function AuthGateCard({
       <div className="mb-6 flex items-center justify-between">
         <div className="flex items-center gap-3">
           <img
-            src="/icon-192.png"
+            src="/icon.svg"
             alt="ملخص المحاضرات"
-            className="h-10 w-10 shrink-0 rounded-xl shadow-xs"
+            className="h-10 w-10 shrink-0 rounded-[10px]"
           />
           <span className="text-lg font-bold text-slate-900 dark:text-slate-50">
             ملخص المحاضرات
@@ -33,32 +33,37 @@ export function AuthGateCard({
         <ThemeToggle theme={theme} onToggle={onToggleTheme} />
       </div>
 
-      <section className="rounded-3xl border border-slate-200/90 bg-white p-6 shadow-md shadow-slate-200/50 sm:p-10 dark:border-slate-800 dark:bg-slate-900 dark:shadow-none">
+      <section className="rounded-xl border border-slate-200 bg-white p-6 sm:p-10 dark:border-slate-700 dark:bg-slate-900">
         <div className="sm:text-center">
           <h1 className="text-2xl font-bold leading-snug text-slate-900 sm:text-3xl dark:text-slate-50">
             محاضراتك وملخصاتك محفوظة في حسابك السحابي
           </h1>
-          <p className="mx-auto mt-3 max-w-xl text-sm leading-relaxed text-slate-600 sm:text-base dark:text-slate-400">
+          <p
+            dir="auto"
+            className="mx-auto mt-3 max-w-xl text-sm leading-relaxed text-slate-600 sm:text-base dark:text-slate-400"
+          >
             سجّل دخولك بحساب Google لتفريغ التسجيلات الصوتية وملفات PDF و PowerPoint (بكل أنواعها والفيديوهات المدمجة جواها)، ومزامنة المواد والملخصات وأسئلة المراجعة عبر كل أجهزتك.
           </p>
         </div>
 
         <div className="mt-6 grid gap-3 sm:grid-cols-3">
-          <div className="rounded-2xl border border-slate-200/80 bg-slate-50/70 p-3.5 text-xs dark:border-slate-800 dark:bg-slate-800/40">
+          <div className="rounded-xl border border-slate-200 bg-slate-50 p-3.5 text-xs dark:border-slate-700 dark:bg-slate-800/50">
             <Cloud className="mb-2 h-4 w-4 text-indigo-600 dark:text-indigo-400" />
             <p className="font-bold text-slate-800 dark:text-slate-100">تخزين سحابي</p>
             <p className="mt-1 text-slate-500 dark:text-slate-400">
               موادك وملخصاتك وكروت المراجعة متزامنة دايماً.
             </p>
           </div>
-          <div className="rounded-2xl border border-slate-200/80 bg-slate-50/70 p-3.5 text-xs dark:border-slate-800 dark:bg-slate-800/40">
+          <div className="rounded-xl border border-slate-200 bg-slate-50 p-3.5 text-xs dark:border-slate-700 dark:bg-slate-800/50">
             <Film className="mb-2 h-4 w-4 text-indigo-600 dark:text-indigo-400" />
-            <p className="font-bold text-slate-800 dark:text-slate-100">دعم PowerPoint كامل</p>
-            <p className="mt-1 text-slate-500 dark:text-slate-400">
+            <p dir="auto" className="font-bold text-slate-800 dark:text-slate-100">
+              دعم PowerPoint كامل
+            </p>
+            <p dir="auto" className="mt-1 text-slate-500 dark:text-slate-400">
               PPTX, PPSX, POTX, PPTM, PPT مع تشغيل وتفريغ الفيديو المدمج.
             </p>
           </div>
-          <div className="rounded-2xl border border-slate-200/80 bg-slate-50/70 p-3.5 text-xs dark:border-slate-800 dark:bg-slate-800/40">
+          <div className="rounded-xl border border-slate-200 bg-slate-50 p-3.5 text-xs dark:border-slate-700 dark:bg-slate-800/50">
             <Mic className="mb-2 h-4 w-4 text-indigo-600 dark:text-indigo-400" />
             <p className="font-bold text-slate-800 dark:text-slate-100">صوت مباشر وسريع</p>
             <p className="mt-1 text-slate-500 dark:text-slate-400">
@@ -68,7 +73,10 @@ export function AuthGateCard({
         </div>
 
         {error && (
-          <div className="mt-5 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs font-semibold text-rose-700 sm:text-center dark:border-rose-900 dark:bg-rose-950/40 dark:text-rose-300">
+          <div
+            dir="auto"
+            className="mt-5 rounded-[10px] border border-rose-200 bg-rose-50 px-4 py-3 text-xs font-semibold text-rose-700 sm:text-center dark:border-rose-800/70 dark:bg-rose-950/40 dark:text-rose-300"
+          >
             {error}
           </div>
         )}
@@ -78,7 +86,7 @@ export function AuthGateCard({
             type="button"
             disabled={signingIn}
             onClick={onSignIn}
-            className="inline-flex min-h-[48px] w-full cursor-pointer items-center justify-center gap-2.5 rounded-2xl bg-indigo-600 px-8 py-3 text-sm font-bold text-white shadow-xs transition hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-60 sm:w-auto"
+            className="inline-flex min-h-[48px] w-full cursor-pointer items-center justify-center gap-2.5 rounded-[10px] bg-indigo-600 px-8 py-3 text-sm font-bold text-white transition hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-60 sm:w-auto dark:bg-indigo-400 dark:text-slate-950 dark:hover:bg-indigo-300"
           >
             {signingIn ? (
               <>

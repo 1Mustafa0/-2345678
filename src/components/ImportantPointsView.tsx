@@ -517,13 +517,13 @@ export function ImportantPointsView({
 
   const actionBtnBase =
     'inline-flex min-h-[44px] cursor-pointer items-center justify-center gap-1.5 rounded-[10px] border px-3.5 text-sm transition disabled:cursor-not-allowed disabled:opacity-50';
-  const secondaryBtnCls = `${actionBtnBase} border-slate-300 bg-white text-indigo-700 hover:bg-slate-100 dark:border-[#33415f] dark:bg-[#172038] dark:text-[#c7d2fe] dark:hover:bg-[#1f2b49]`;
+  const secondaryBtnCls = `${actionBtnBase} border-slate-200 bg-white text-indigo-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:hover:bg-slate-700`;
 
   return (
     <>
       <div
         dir="rtl"
-        className="min-h-screen bg-slate-50 px-4 py-6 text-slate-900 dark:bg-[#0b1120] dark:text-[#eef2ff] print:hidden"
+        className="min-h-screen bg-slate-50 px-4 py-6 text-slate-900 dark:bg-slate-950 dark:text-slate-100 print:hidden"
       >
         <main className="mx-auto flex max-w-[880px] flex-col gap-4">
           {/* Header */}
@@ -534,15 +534,15 @@ export function ImportantPointsView({
                 onClick={onBack}
                 aria-label="رجوع"
                 title="رجوع"
-                className="inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center rounded-[10px] border border-slate-300 bg-white text-slate-700 transition hover:bg-slate-100 dark:border-[#33415f] dark:bg-[#172038] dark:text-[#c7d2fe] dark:hover:bg-[#1f2b49]"
+                className="inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center rounded-[10px] border border-slate-200 bg-white text-slate-700 transition hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:hover:bg-slate-700"
               >
                 <ArrowRight className="h-4 w-4" />
               </button>
               <div className="min-w-0">
-                <h1 className="m-0 text-[28px] font-bold leading-tight text-slate-900 dark:text-[#eef2ff]">
+                <h1 className="m-0 text-[28px] font-bold leading-tight text-slate-900 dark:text-slate-100">
                   مهم المادة
                 </h1>
-                <span className="block truncate text-sm text-slate-500 dark:text-[#a9b4cc]">
+                <span dir="auto" className="block truncate text-sm text-slate-500 dark:text-slate-300">
                   {selectedCourse || 'كل المواد'} · <span className="font-num">{scopedTotals.total}</span> نقطة
                 </span>
               </div>
@@ -555,7 +555,7 @@ export function ImportantPointsView({
                 disabled={refreshing || loading}
                 aria-label="تحديث النقاط"
                 title="تحديث النقاط"
-                className="inline-flex min-h-[44px] min-w-[44px] cursor-pointer items-center justify-center rounded-[10px] border border-slate-300 bg-white text-slate-700 transition hover:bg-slate-100 disabled:opacity-50 dark:border-[#33415f] dark:bg-[#172038] dark:text-[#c7d2fe] dark:hover:bg-[#1f2b49]"
+                className="inline-flex min-h-[44px] min-w-[44px] cursor-pointer items-center justify-center rounded-[10px] border border-slate-200 bg-white text-slate-700 transition hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:hover:bg-slate-700"
               >
                 <RefreshCw className={`h-4 w-4 ${refreshing ? 'animate-spin' : ''}`} />
               </button>
@@ -574,13 +574,13 @@ export function ImportantPointsView({
           {/* Thin progress bar */}
           {!loading && (
             <div className="flex items-center gap-3">
-              <div className="h-2 flex-1 overflow-hidden rounded-lg bg-slate-200 dark:bg-[#1e293b]">
+              <div className="h-2 flex-1 overflow-hidden rounded-lg bg-slate-200 dark:bg-slate-800">
                 <div
-                  className="h-2 rounded-lg bg-emerald-500 transition-all duration-300 dark:bg-[#34d399]"
+                  className="h-2 rounded-lg bg-emerald-500 transition-all duration-300 dark:bg-emerald-400"
                   style={{ width: `${progressPct}%` }}
                 />
               </div>
-              <span className="shrink-0 text-sm text-slate-600 dark:text-[#a9b4cc]">
+              <span className="shrink-0 text-sm text-slate-600 dark:text-slate-300">
                 ذاكرت <span className="font-num">{scopedTotals.studiedCount}</span> من{' '}
                 <span className="font-num">{scopedTotals.total}</span>
               </span>
@@ -606,8 +606,8 @@ export function ImportantPointsView({
                   aria-pressed={active}
                   className={`min-h-[44px] cursor-pointer rounded-[10px] border px-3.5 text-sm transition ${
                     active
-                      ? 'border-[#4f46e5] bg-[#4f46e5] font-semibold text-white'
-                      : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-100 dark:border-[#33415f] dark:bg-[#172038] dark:text-[#c7d2fe] dark:hover:bg-[#1f2b49]'
+                      ? 'border-indigo-600 bg-indigo-600 font-semibold text-white dark:border-indigo-400 dark:bg-indigo-400 dark:text-slate-950'
+                      : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:hover:bg-slate-700'
                   }`}
                 >
                   {tab.label}
@@ -625,14 +625,14 @@ export function ImportantPointsView({
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
                 placeholder="ابحث في النقاط..."
-                className="min-h-[44px] w-full cursor-text rounded-[10px] border border-slate-300 bg-white px-3.5 pl-10 text-sm text-slate-900 placeholder:text-slate-400 focus:border-[#4f46e5] focus:outline-none focus:ring-2 focus:ring-indigo-500/25 dark:border-[#33415f] dark:bg-[#172038] dark:text-[#eef2ff] dark:placeholder:text-[#8b97b3]"
+                className="min-h-[44px] w-full cursor-text rounded-[10px] border border-slate-200 bg-white px-3.5 pl-11 text-sm text-slate-900 placeholder:text-slate-400 focus:border-indigo-500 focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:placeholder:text-slate-400 dark:focus:border-indigo-400"
               />
               {searchQuery && (
                 <button
                   type="button"
                   onClick={() => setSearchQuery('')}
                   aria-label="مسح البحث"
-                  className="absolute left-2 top-1/2 -translate-y-1/2 cursor-pointer rounded-md p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:text-[#a9b4cc] dark:hover:bg-[#243152] dark:hover:text-[#eef2ff]"
+                  className="absolute left-1 top-1/2 flex h-9 w-9 -translate-y-1/2 cursor-pointer items-center justify-center rounded-lg text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:text-slate-300 dark:hover:bg-slate-700 dark:hover:text-slate-100"
                 >
                   <X className="h-4 w-4" />
                 </button>
@@ -644,7 +644,7 @@ export function ImportantPointsView({
                 value={selectedCourse}
                 onChange={(e) => handleCourseSelect(e.target.value)}
                 aria-label="تصفية حسب المادة"
-                className="min-h-[44px] shrink-0 cursor-pointer rounded-[10px] border border-slate-300 bg-white px-3 text-sm text-slate-800 focus:border-[#4f46e5] focus:outline-none focus:ring-2 focus:ring-indigo-500/25 sm:max-w-[200px] dark:border-[#33415f] dark:bg-[#172038] dark:text-[#c7d2fe]"
+                className="min-h-[44px] shrink-0 cursor-pointer rounded-[10px] border border-slate-200 bg-white px-3 text-sm text-slate-800 focus:border-indigo-500 focus:outline-none sm:max-w-[200px] dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:focus:border-indigo-400"
               >
                 <option value="">كل المواد</option>
                 {courses.map((c) => (
@@ -657,7 +657,7 @@ export function ImportantPointsView({
           </div>
 
           {!loading && normalizedQuery && (
-            <p className="m-0 text-xs text-slate-500 dark:text-[#8b97b3]">
+            <p className="m-0 text-xs text-slate-500 dark:text-slate-400">
               معروض <span className="font-num">{filteredPoints.length}</span> من{' '}
               <span className="font-num">{scopedTotals.total}</span>
             </p>
@@ -665,19 +665,19 @@ export function ImportantPointsView({
 
           {/* Partial load notice */}
           {failedLecturesCount > 0 && !loading && (
-            <div className="rounded-[10px] border border-amber-300 bg-amber-50 px-3.5 py-2.5 text-xs font-medium text-amber-800 dark:border-[#6b5417] dark:bg-[#241d0c] dark:text-[#fbbf24]">
+            <div className="rounded-[10px] border border-amber-300 bg-amber-50 px-3.5 py-2.5 text-xs font-medium text-amber-800 dark:border-amber-800 dark:bg-amber-950 dark:text-amber-400">
               تعذّر قراءة <span className="font-num font-bold">{failedLecturesCount}</span> محاضرة — جرّب زر التحديث لإعادة المحاولة.
             </div>
           )}
 
           {/* Content states */}
           {loading ? (
-            <div className="flex flex-col items-center justify-center gap-3 rounded-[14px] border border-slate-200 bg-white py-16 text-sm text-slate-500 dark:border-[#26324d] dark:bg-[#121a2e] dark:text-[#a9b4cc]">
-              <Loader2 className="h-6 w-6 animate-spin text-[#4f46e5] dark:text-[#818cf8]" />
+            <div className="flex flex-col items-center justify-center gap-3 rounded-xl border border-slate-200 bg-white py-16 text-sm text-slate-500 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300">
+              <Loader2 className="h-6 w-6 animate-spin text-indigo-600 dark:text-indigo-400" />
               <span>جاري تحميل النقاط المهمة…</span>
             </div>
           ) : loadError ? (
-            <div className="rounded-[14px] border border-rose-300 bg-rose-50 px-5 py-8 text-center dark:border-rose-900/60 dark:bg-rose-950/30">
+            <div className="rounded-xl border border-rose-300 bg-rose-50 px-5 py-8 text-center dark:border-rose-900/60 dark:bg-rose-950/30">
               <p className="text-sm font-semibold text-rose-700 dark:text-rose-200">{loadError}</p>
               <button
                 type="button"
@@ -689,34 +689,34 @@ export function ImportantPointsView({
               </button>
             </div>
           ) : scopedTotals.total === 0 ? (
-            <div className="rounded-[14px] border border-dashed border-slate-300 bg-white px-5 py-14 text-center dark:border-[#33415f] dark:bg-[#121a2e]">
+            <div className="rounded-xl border border-dashed border-slate-300 bg-white px-5 py-14 text-center dark:border-slate-700 dark:bg-slate-900">
               <Star className="mx-auto mb-3 h-8 w-8 text-amber-400" />
-              <p className="m-0 text-base font-bold text-slate-900 dark:text-[#eef2ff]">
+              <p className="m-0 text-base font-bold text-slate-900 dark:text-slate-100">
                 مفيش نقاط مهمة محفوظة{selectedCourse ? ` في «${selectedCourse}»` : ''} لسه
               </p>
-              <p className="mt-1.5 text-sm text-slate-500 dark:text-[#a9b4cc]">
+              <p className="mt-1.5 text-sm text-slate-500 dark:text-slate-300">
                 علّم أي جملة بـ «مهم» جوه المحاضرة وهتظهر هنا فوراً.
               </p>
             </div>
           ) : activeTab === 'todo' && !normalizedQuery && scopedTotals.remainingCount === 0 ? (
-            <div className="rounded-[14px] border border-emerald-300 bg-emerald-50/80 px-5 py-12 text-center dark:border-emerald-800/70 dark:bg-emerald-950/30">
-              <p className="m-0 text-lg font-bold text-emerald-800 dark:text-[#34d399]">
+            <div className="rounded-xl border border-emerald-300 bg-emerald-50/80 px-5 py-12 text-center dark:border-emerald-800/70 dark:bg-emerald-950/30">
+              <p className="m-0 text-lg font-bold text-emerald-800 dark:text-emerald-400">
                 خلصت كل النقاط!
               </p>
-              <p className="mt-1.5 text-sm text-slate-600 dark:text-[#a9b4cc]">
+              <p className="mt-1.5 text-sm text-slate-600 dark:text-slate-300">
                 ذاكرت {scopedTotals.total} من {scopedTotals.total} نقطة.
               </p>
               <button
                 type="button"
                 onClick={() => setActiveTab('all')}
-                className="mt-4 min-h-[44px] cursor-pointer rounded-[10px] border border-[#4f46e5] bg-[#4f46e5] px-4 text-sm font-semibold text-white hover:bg-indigo-700"
+                className="mt-4 min-h-[44px] cursor-pointer rounded-[10px] border border-indigo-600 bg-indigo-600 px-4 text-sm font-semibold text-white hover:bg-indigo-700 dark:border-indigo-400 dark:bg-indigo-400 dark:text-slate-950 dark:hover:bg-indigo-300"
               >
                 عرض الكل
               </button>
             </div>
           ) : filteredPoints.length === 0 ? (
-            <div className="rounded-[14px] border border-dashed border-slate-300 bg-white px-5 py-12 text-center dark:border-[#33415f] dark:bg-[#121a2e]">
-              <p className="m-0 text-sm font-bold text-slate-800 dark:text-[#eef2ff]">
+            <div className="rounded-xl border border-dashed border-slate-300 bg-white px-5 py-12 text-center dark:border-slate-700 dark:bg-slate-900">
+              <p className="m-0 text-sm font-bold text-slate-800 dark:text-slate-100">
                 {activeTab === 'exam' && !normalizedQuery
                   ? 'مفيش نقاط متصنّفة كمعلومات امتحان حالياً.'
                   : activeTab === 'study' && !normalizedQuery
@@ -739,7 +739,7 @@ export function ImportantPointsView({
               {/* Section 1: Exam info cards */}
               {showExamSection && (
                 <>
-                  <h2 className="mt-2 mb-0 text-[20px] font-bold text-slate-900 dark:text-[#eef2ff]">
+                  <h2 className="mt-2 mb-0 text-[20px] font-bold text-slate-900 dark:text-slate-100">
                     قبل ما تذاكر: الامتحان
                   </h2>
                   <section aria-label="قبل ما تذاكر: الامتحان" className="flex flex-wrap gap-3">
@@ -751,19 +751,19 @@ export function ImportantPointsView({
                       return (
                         <article
                           key={item.id}
-                          className={`flex min-w-0 flex-[1_1_220px] flex-col gap-1.5 rounded-[14px] border p-4 transition ${
+                          className={`flex min-w-0 flex-[1_1_220px] flex-col gap-1.5 rounded-xl border p-4 transition ${
                             item.studied
-                              ? 'border-emerald-300 bg-emerald-50/70 opacity-90 dark:border-emerald-800/70 dark:bg-[#10241d]'
-                              : 'border-amber-300 bg-amber-50/90 dark:border-[#6b5417] dark:bg-[#241d0c]'
+                              ? 'border-emerald-300 bg-emerald-50/70 opacity-90 dark:border-emerald-800/60 dark:bg-emerald-950/30'
+                              : 'border-amber-300 bg-amber-50/90 dark:border-amber-800/70 dark:bg-amber-950/35'
                           }`}
                         >
-                          <span className="text-[13px] font-bold text-amber-700 dark:text-[#fbbf24]">
+                          <span className="text-[13px] font-bold text-amber-700 dark:text-amber-400">
                             {catLabel}
                             {item.low ? ' · راجع الصوت' : ''}
                           </span>
                           <strong
                             dir="auto"
-                            className="break-words text-[18px] font-bold leading-[1.6] text-slate-900 dark:text-[#eef2ff]"
+                            className="break-words text-[18px] font-bold leading-[1.6] text-slate-900 dark:text-slate-100"
                           >
                             <HighlightMatch text={item.text} query={searchQuery} />
                           </strong>
@@ -791,8 +791,8 @@ export function ImportantPointsView({
                               aria-pressed={item.studied}
                               className={`${actionBtnBase} ${
                                 item.studied
-                                  ? 'border-emerald-400 bg-emerald-100 text-emerald-800 dark:border-emerald-600/80 dark:bg-emerald-950/60 dark:text-[#34d399]'
-                                  : 'border-slate-300 bg-white text-indigo-700 hover:bg-slate-100 dark:border-[#33415f] dark:bg-[#172038] dark:text-[#c7d2fe] dark:hover:bg-[#1f2b49]'
+                                  ? 'border-emerald-400 bg-emerald-100 text-emerald-800 dark:border-emerald-600/80 dark:bg-emerald-950/60 dark:text-emerald-400'
+                                  : 'border-slate-200 bg-white text-indigo-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:hover:bg-slate-700'
                               }`}
                             >
                               ✓ ذاكرتها
@@ -813,10 +813,10 @@ export function ImportantPointsView({
                     aria-label={group.lectureTitle}
                     className="flex flex-col gap-3"
                   >
-                    <h2 className="mt-2 mb-0 flex flex-wrap items-baseline gap-x-2 gap-y-0.5 text-[20px] font-bold text-slate-900 dark:text-[#eef2ff]">
-                      <span>{group.lectureTitle}</span>
+                    <h2 className="mt-2 mb-0 flex flex-wrap items-baseline gap-x-2 gap-y-0.5 text-[20px] font-bold text-slate-900 dark:text-slate-100">
+                      <span dir="auto">{group.lectureTitle}</span>
                       {!selectedCourse && (
-                        <span className="text-xs font-normal text-slate-500 dark:text-[#8b97b3]">
+                        <span dir="auto" className="text-xs font-normal text-slate-500 dark:text-slate-400">
                           {group.course}
                         </span>
                       )}
@@ -831,25 +831,25 @@ export function ImportantPointsView({
                       return (
                         <article
                           key={item.id}
-                          className={`flex flex-wrap items-center gap-3 rounded-[14px] border p-4 transition ${
+                          className={`flex flex-wrap items-center gap-3 rounded-xl border p-4 transition ${
                             item.studied
-                              ? 'border-emerald-300 bg-emerald-50/50 opacity-85 dark:border-emerald-900/70 dark:bg-[#102022]'
-                              : 'border-slate-200 bg-white dark:border-[#26324d] dark:bg-[#121a2e]'
+                              ? 'border-emerald-300 bg-emerald-50/50 opacity-85 dark:border-emerald-800/60 dark:bg-emerald-950/30'
+                              : 'border-slate-200 bg-white dark:border-slate-700 dark:bg-slate-900'
                           }`}
                         >
                           <div className="flex min-w-0 flex-[1_1_260px] flex-col gap-1">
                             {headingText && (
-                              <h3 className="m-0 break-words text-[17px] font-bold text-slate-900 dark:text-[#eef2ff]">
+                              <h3 dir="auto" className="m-0 break-words text-[17px] font-bold text-slate-900 dark:text-slate-100">
                                 <HighlightMatch text={headingText} query={searchQuery} />
                               </h3>
                             )}
                             <p
                               dir="auto"
-                              className="m-0 break-words text-[15px] leading-[1.8] text-slate-600 dark:text-[#a9b4cc]"
+                              className="m-0 break-words text-[15px] leading-[1.8] text-slate-600 dark:text-slate-300"
                             >
                               <HighlightMatch text={item.text} query={searchQuery} />
                             </p>
-                            <span className="max-w-full text-[13px] text-slate-500 dark:text-[#8b97b3]">
+                            <span className="max-w-full text-[13px] text-slate-500 dark:text-slate-400">
                               {unitLabel(item.sectionMode)}{' '}
                               <span className="font-num">{item.slide}</span>
                               {item.low ? ' · راجع الصوت' : ''}
@@ -880,8 +880,8 @@ export function ImportantPointsView({
                               aria-pressed={item.studied}
                               className={`${actionBtnBase} ${
                                 item.studied
-                                  ? 'border-emerald-400 bg-emerald-100 text-emerald-800 dark:border-emerald-600/80 dark:bg-emerald-950/60 dark:text-[#34d399]'
-                                  : 'border-slate-300 bg-white text-indigo-700 hover:bg-slate-100 dark:border-[#33415f] dark:bg-[#172038] dark:text-[#c7d2fe] dark:hover:bg-[#1f2b49]'
+                                  ? 'border-emerald-400 bg-emerald-100 text-emerald-800 dark:border-emerald-600/80 dark:bg-emerald-950/60 dark:text-emerald-400'
+                                  : 'border-slate-200 bg-white text-indigo-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:hover:bg-slate-700'
                               }`}
                             >
                               ✓ ذاكرتها
@@ -899,7 +899,7 @@ export function ImportantPointsView({
           {toast && (
             <div
               role="status"
-              className={`fixed bottom-4 left-1/2 z-50 -translate-x-1/2 rounded-xl px-4 py-2.5 text-xs font-bold shadow-lg ${
+              className={`fixed bottom-4 left-1/2 z-50 -translate-x-1/2 rounded-[10px] border border-slate-700/80 px-4 py-2.5 text-xs font-bold dark:border-slate-300/80 ${
                 toast.tone === 'err'
                   ? 'bg-rose-600 text-white'
                   : 'bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900'

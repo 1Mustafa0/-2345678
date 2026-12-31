@@ -243,7 +243,7 @@ export const AudioTimelineBar = memo(function AudioTimelineBar({
         <div
           ref={dotRef}
           style={{ left: '0%' }}
-          className="pointer-events-none absolute top-[11px] h-3 w-3 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-white bg-indigo-600 shadow-sm will-change-[left] dark:border-slate-900 dark:bg-indigo-400"
+          className="pointer-events-none absolute top-[11px] h-3 w-3 -translate-x-1/2 -translate-y-1/2 rounded-full border border-white bg-indigo-600 will-change-[left] dark:border-slate-900 dark:bg-indigo-400"
         />
       </div>
 

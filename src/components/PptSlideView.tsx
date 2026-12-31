@@ -128,7 +128,7 @@ export function PptSlideView({
               />
             </button>
             {!imgLoaded && (
-              <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-slate-50 text-xs font-medium text-slate-400 dark:bg-[#172038] dark:text-slate-400">
+              <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-slate-50 text-xs font-medium text-slate-400 dark:bg-slate-800 dark:text-slate-400">
                 جاري تحميل سلايد {asset.slide}…
               </div>
             )}
@@ -176,7 +176,7 @@ export function PptSlideView({
                 alt={asset.title || `سلايد ${asset.slide}`}
                 referrerPolicy="no-referrer"
                 onClick={(e) => e.stopPropagation()}
-                className="max-h-[92vh] max-w-[96vw] rounded-lg bg-white object-contain shadow-2xl"
+                className="max-h-[92vh] max-w-[96vw] rounded-lg bg-white border border-slate-700 object-contain"
               />
             </div>
           )}
@@ -195,7 +195,7 @@ export function PptSlideView({
                   setRetryCount((c) => c + 1);
                   onRefreshToken?.();
                 }}
-                className="cursor-pointer rounded-md bg-amber-600 px-2.5 py-1 text-[11px] font-bold text-white hover:bg-amber-700"
+                className="cursor-pointer rounded-md bg-amber-600 px-2.5 py-1 text-[11px] font-bold text-slate-950 hover:bg-amber-500"
               >
                 إعادة المحاولة
               </button>

@@ -285,18 +285,18 @@ export function AskCoursePanel({
   return (
     <section
       aria-label="اسأل المادة بالكامل"
-      className="mb-6 rounded-2xl border border-indigo-200/90 bg-white p-4 sm:p-5 dark:border-[#33415f] dark:bg-[#121a2e]"
+      className="mb-6 rounded-xl border border-slate-200 bg-white p-4 sm:p-5 dark:border-slate-700 dark:bg-slate-900"
     >
-      <div className="mb-3 flex items-center justify-between gap-2 border-b border-slate-100 pb-3 dark:border-[#26324d]">
+      <div className="mb-3 flex items-center justify-between gap-2 border-b border-slate-200 pb-3 dark:border-slate-700">
         <div className="flex min-w-0 items-center gap-2.5">
-          <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-indigo-600 text-white">
+          <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-[10px] bg-indigo-600 text-white dark:bg-indigo-400 dark:text-slate-950">
             <MessageSquareText className="h-4.5 w-4.5" />
           </div>
           <div className="min-w-0">
-            <h3 className="truncate text-sm font-extrabold text-slate-900 dark:text-slate-100">
+            <h3 dir="auto" className="truncate text-sm font-bold text-slate-900 dark:text-slate-100">
               اسأل في مادة «{courseName}» بالكامل
             </h3>
-            <p className="text-[11px] text-slate-500 dark:text-slate-400">
+            <p className="text-xs text-slate-500 dark:text-slate-400">
               يرد من كل المحاضرات الجاهزة (
               <span className="font-num font-bold text-slate-700 dark:text-slate-300">
                 {readyLectures.length}
@@ -311,7 +311,7 @@ export function AskCoursePanel({
               type="button"
               onClick={() => setMessages([])}
               aria-label="مسح المحادثة"
-              className="inline-flex min-h-[34px] cursor-pointer items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 text-[11px] font-bold text-slate-600 transition hover:text-rose-600 dark:border-[#33415f] dark:bg-[#172038] dark:text-slate-300 dark:hover:text-rose-400"
+              className="inline-flex min-h-[44px] cursor-pointer items-center gap-1 rounded-[10px] border border-slate-200 bg-slate-50 px-3 text-xs font-bold text-slate-600 transition hover:text-rose-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300 dark:hover:text-rose-400"
             >
               <Trash2 className="h-3.5 w-3.5" />
               <span className="hidden sm:inline">مسح</span>
@@ -321,7 +321,7 @@ export function AskCoursePanel({
             type="button"
             onClick={onClose}
             aria-label="إغلاق اسأل المادة"
-            className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-lg text-slate-500 transition hover:bg-slate-100 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-[#1f2b49] dark:hover:text-slate-100"
+            className="flex h-11 w-11 cursor-pointer items-center justify-center rounded-[10px] text-slate-500 transition hover:bg-slate-100 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
           >
             <X className="h-4 w-4" />
           </button>
@@ -329,7 +329,7 @@ export function AskCoursePanel({
       </div>
 
       {readyLectures.length === 0 ? (
-        <div className="rounded-xl border border-dashed border-slate-200 bg-slate-50/70 p-4 text-center text-xs font-medium text-slate-500 dark:border-[#2c3a58] dark:bg-[#172038]/50 dark:text-slate-400">
+        <div className="rounded-xl border border-dashed border-slate-200 bg-slate-50/70 p-4 text-center text-xs font-medium text-slate-500 dark:border-slate-700 dark:bg-slate-800/50 dark:text-slate-400">
           لسه مفيش محاضرات جاهزة في المادة دي عشان أجاوب منها — بمجرد ما تخلص معالجة محاضرة أو أكتر تقدر تسأل هنا في المنهج كله.
         </div>
       ) : (
@@ -346,7 +346,7 @@ export function AskCoursePanel({
                     type="button"
                     disabled={loading}
                     onClick={() => submitQuestion(q)}
-                    className="cursor-pointer rounded-xl border border-indigo-200 bg-indigo-50/70 px-3 py-2 text-right text-xs font-semibold text-indigo-800 transition hover:bg-indigo-100 disabled:opacity-50 dark:border-[#33415f] dark:bg-[#172038] dark:text-[#c7d2fe] dark:hover:bg-[#1f2b49]"
+                    className="min-h-[44px] cursor-pointer rounded-[10px] border border-slate-200 bg-slate-50 px-3 py-2 text-right text-xs font-semibold text-slate-800 transition hover:border-indigo-300 hover:bg-indigo-50/70 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:hover:border-slate-600 dark:hover:bg-slate-700"
                   >
                     {q}
                   </button>
@@ -361,12 +361,12 @@ export function AskCoursePanel({
                   className={`flex ${m.role === 'user' ? 'justify-start' : 'justify-end'}`}
                 >
                   <div
-                    className={`max-w-[94%] rounded-2xl px-3.5 py-2.5 text-sm leading-relaxed sm:max-w-[85%] ${
+                    className={`max-w-[94%] rounded-xl px-3.5 py-2.5 text-sm leading-relaxed sm:max-w-[85%] ${
                       m.role === 'user'
-                        ? 'rounded-tr-sm bg-indigo-600 text-white'
+                        ? 'rounded-tr-sm bg-indigo-600 text-white dark:bg-indigo-400 dark:font-medium dark:text-slate-950'
                         : m.error
                         ? 'rounded-tl-sm border border-rose-200 bg-rose-50 text-rose-700 dark:border-rose-800/70 dark:bg-rose-950/40 dark:text-rose-300'
-                        : 'rounded-tl-sm border border-slate-200 bg-slate-50 text-slate-800 dark:border-[#2c3a58] dark:bg-[#172038] dark:text-slate-100'
+                        : 'rounded-tl-sm border border-slate-200 bg-slate-50 text-slate-800 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100'
                     }`}
                   >
                     {m.error && (
@@ -385,7 +385,7 @@ export function AskCoursePanel({
                     </p>
 
                     {m.citations && m.citations.length > 0 && (
-                      <div className="mt-2.5 flex flex-wrap gap-1.5 border-t border-slate-200/80 pt-2 dark:border-[#2c3a58]">
+                      <div className="mt-2.5 flex flex-wrap gap-1.5 border-t border-slate-200/80 pt-2 dark:border-slate-700">
                         {m.citations.map((c, idx) => {
                           const unitLabel = c.sectionMode === 'topics' ? 'المحور' : 'السلايد';
                           const hasTime = Boolean(c.hasAudio) && c.startSec > 0;
@@ -394,10 +394,10 @@ export function AskCoursePanel({
                               key={`${m.id}_c_${idx}`}
                               type="button"
                               onClick={() => onOpenCitation(c)}
-                              className="inline-flex max-w-full cursor-pointer items-center gap-1.5 rounded-lg border border-indigo-200 bg-white px-2.5 py-1.5 text-right text-[11px] font-bold text-indigo-700 transition hover:border-indigo-400 hover:bg-indigo-50 dark:border-[#3b4d74] dark:bg-[#0f172a] dark:text-indigo-300 dark:hover:bg-[#1f2b49]"
+                              className="inline-flex min-h-[36px] max-w-full cursor-pointer items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-right text-xs font-bold text-indigo-700 transition hover:border-indigo-400 hover:bg-indigo-50 dark:border-slate-700 dark:bg-slate-900 dark:text-indigo-300 dark:hover:bg-slate-700"
                             >
                               <BookOpen className="h-3 w-3 shrink-0 opacity-80" />
-                              <span className="max-w-[140px] truncate text-slate-700 dark:text-slate-200">
+                              <span dir="auto" className="max-w-[140px] truncate text-slate-700 dark:text-slate-200">
                                 {c.lectureTitle}
                               </span>
                               <span className="shrink-0 opacity-60">·</span>
@@ -431,7 +431,7 @@ export function AskCoursePanel({
               ))}
               {loading && (
                 <div className="flex justify-end">
-                  <div className="inline-flex items-center gap-2 rounded-2xl rounded-tl-sm border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs font-semibold text-slate-600 dark:border-[#2c3a58] dark:bg-[#172038] dark:text-slate-300">
+                  <div className="inline-flex items-center gap-2 rounded-xl rounded-tl-sm border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs font-semibold text-slate-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300">
                     <Loader2 className="h-4 w-4 animate-spin text-indigo-600 dark:text-indigo-400" />
                     {preparingCloud
                       ? 'بجهّز بيانات محاضرات المادة…'
@@ -459,13 +459,13 @@ export function AskCoursePanel({
               disabled={loading}
               onChange={(e) => setInput(e.target.value)}
               placeholder={`اسأل أي سؤال عن مادة «${courseName}» كلها…`}
-              className="min-h-[44px] min-w-0 flex-1 rounded-xl border border-slate-300 bg-slate-50 px-3.5 text-sm text-slate-900 placeholder:text-slate-400 focus:border-indigo-500 focus:bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500/20 disabled:opacity-60 dark:border-[#33415f] dark:bg-[#0f172a] dark:text-slate-100 dark:focus:border-indigo-400"
+              className="min-h-[44px] min-w-0 flex-1 rounded-[10px] border border-slate-200 bg-slate-50 px-3.5 text-sm text-slate-900 placeholder:text-slate-400 focus:border-indigo-500 focus:bg-white focus:outline-none disabled:opacity-60 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 dark:focus:border-indigo-400 dark:focus:bg-slate-950"
             />
             <button
               type="submit"
               disabled={loading || input.trim().length < 2}
               aria-label="إرسال السؤال"
-              className="inline-flex min-h-[44px] shrink-0 cursor-pointer items-center justify-center gap-1.5 rounded-xl bg-indigo-600 px-4 text-sm font-bold text-white transition hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-50"
+              className="inline-flex min-h-[44px] shrink-0 cursor-pointer items-center justify-center gap-1.5 rounded-[10px] bg-indigo-600 px-4 text-sm font-bold text-white transition hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-50 dark:bg-indigo-400 dark:text-slate-950 dark:hover:bg-indigo-300"
             >
               {loading ? (
                 <Loader2 className="h-4 w-4 animate-spin" />
