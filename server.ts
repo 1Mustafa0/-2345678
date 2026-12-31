@@ -38,6 +38,7 @@ import {
   mergeCallMetrics,
   normalizeEnglishTermsInSegments,
   runWithMetrics,
+  extractFirstSlideTitle,
   suggestLectureTitle,
   transcribeChunks,
   type CallMetricsCollector,
@@ -1799,6 +1800,11 @@ async function processLecture(
         }
       } catch (titleErr) {
         console.warn(`[auto-title:${id}]`, titleErr instanceof Error ? titleErr.message : titleErr);
+        const slideFallback = extractFirstSlideTitle(workingTexts, overview, params.language);
+        if (slideFallback) {
+          finalTitle = slideFallback;
+          console.log(`[auto-title:${id}] used slide 1 fallback: "${slideFallback}"`);
+        }
       }
     }
 

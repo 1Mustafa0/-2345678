@@ -100,8 +100,40 @@ function markModelCooldown(model: string, durationMs: number): void {
   if (until > prev) modelCooldownUntilMs.set(model, until);
 }
 
-function pickHealthyModel(pool: string[], startIdx: number): { model: string; idx: number } {
+function pickHealthyModel(
+  pool: string[],
+  startIdx: number,
+  excludeModels?: ReadonlySet<string>
+): { model: string; idx: number } {
   const now = Date.now();
+  // First pass: prefer a healthy model that has NOT been excluded/timed out in this call.
+  for (let offset = 0; offset < pool.length; offset++) {
+    const idx = (startIdx + offset) % pool.length;
+    const candidate = pool[idx];
+    if (excludeModels?.has(candidate)) continue;
+    if ((modelCooldownUntilMs.get(candidate) || 0) <= now) {
+      return { model: candidate, idx };
+    }
+  }
+  // Second pass: prefer ANY model not yet excluded/timed out in this call (even if briefly cooling).
+  if (excludeModels && excludeModels.size > 0) {
+    let bestNonExcludedIdx = -1;
+    let bestNonExcludedUntil = Infinity;
+    for (let offset = 0; offset < pool.length; offset++) {
+      const idx = (startIdx + offset) % pool.length;
+      const candidate = pool[idx];
+      if (excludeModels.has(candidate)) continue;
+      const until = modelCooldownUntilMs.get(candidate) || 0;
+      if (until < bestNonExcludedUntil) {
+        bestNonExcludedUntil = until;
+        bestNonExcludedIdx = idx;
+      }
+    }
+    if (bestNonExcludedIdx >= 0) {
+      return { model: pool[bestNonExcludedIdx], idx: bestNonExcludedIdx };
+    }
+  }
+  // Third pass: any healthy model in the pool.
   for (let offset = 0; offset < pool.length; offset++) {
     const idx = (startIdx + offset) % pool.length;
     const candidate = pool[idx];
@@ -332,6 +364,7 @@ async function withRetry<T>(
   const collector = metricsStorage.getStore();
   let last: unknown;
   let modelIdx = 0;
+  const timedOutModels = new Set<string>();
 
   const getEarliestCooldownUntil = () => {
     let earliest = Infinity;
@@ -346,7 +379,8 @@ async function withRetry<T>(
     if (signal?.aborted) throw createAbortError();
     const now = Date.now();
     const allModelsCooling = activePool.every((m) => (modelCooldownUntilMs.get(m) || 0) > now);
-    if (allModelsCooling) {
+    const hasUntriedModel = activePool.some((m) => !timedOutModels.has(m));
+    if (allModelsCooling && !hasUntriedModel) {
       const earliestUntil = getEarliestCooldownUntil();
       const waitMs = Math.max(0, Math.min(earliestUntil - now, 60_000));
       if (waitMs >= 1500) {
@@ -361,7 +395,7 @@ async function withRetry<T>(
         ).catch(() => {});
       }
     }
-    const picked = pickHealthyModel(activePool, modelIdx);
+    const picked = pickHealthyModel(activePool, modelIdx, timedOutModels);
     const activeModel = picked.model;
     modelIdx = picked.idx;
     try {
@@ -422,11 +456,30 @@ async function withRetry<T>(
         break;
       }
       if (collector) collector.retries += 1;
-      const isOverloaded = isOverloadedError(err);
       if (isTimeout) {
-        markModelCooldown(activeModel, 35_000);
+        // Record this model as timed out for THIS call and switch IMMEDIATELY (zero sleep)
+        // to an untried fallback model — never double-bumping modelIdx back onto the same model.
+        timedOutModels.add(activeModel);
+        markModelCooldown(activeModel, 45_000);
+        const fallbackCandidate = activePool.find((m) => !timedOutModels.has(m));
+        if (fallbackCandidate) {
+          modelIdx = activePool.indexOf(fallbackCandidate);
+          console.warn(
+            `[retry] timeout after ${Math.round(timeoutMs / 1000)}s on ${activeModel}; switching immediately to fallback ${fallbackCandidate}`
+          );
+          continue;
+        }
+        // All distinct models in the pool have already timed out once; reset exclusion for one last attempt with a short jittered pause.
+        timedOutModels.clear();
         modelIdx = (modelIdx + 1) % activePool.length;
+        const delayMs = 700 + Math.floor(Math.random() * 350);
+        console.warn(
+          `[retry] all models timed out for this call (last=${activeModel}); retrying ${activePool[modelIdx]} after ${delayMs}ms`
+        );
+        await sleepAbortable(delayMs, signal);
+        continue;
       }
+      const isOverloaded = isOverloadedError(err);
       if (isRateLimit || isOverloaded) {
         modelIdx = (modelIdx + 1) % activePool.length;
         const suggested = isRateLimit ? parseRetryDelayMs(err) : null;
@@ -920,7 +973,8 @@ async function transcribeChunkFast(
   audioAi: GoogleGenAI,
   base64Audio: string,
   language: LectureLanguage,
-  terms = ''
+  terms = '',
+  chunkDurationSec = 0
 ): Promise<string> {
   if (Date.now() < transcribeDisabledUntilMs) {
     return '';
@@ -942,7 +996,7 @@ async function transcribeChunkFast(
         ],
         store: false,
       } as Parameters<typeof audioAi.interactions.create>[0]),
-      ATTEMPT_TIMEOUT_MS
+      computeTranscribeTimeoutMs(chunkDurationSec)
     );
     if (collector) {
       collector.models['gemini-3.5-transcribe'] =
@@ -1096,9 +1150,8 @@ export async function transcribeChunks(
   const maxPass2Recoveries = chunks.length >= 16 ? 3 : chunks.length;
   const maxPass3Recoveries = chunks.length >= 16 ? 2 : chunks.length;
 
-  // Transcribe chunks with 429-aware dynamic concurrency (up to 4 for large lectures when healthy).
-  const initialConcurrency =
-    chunks.length >= 6 && !isGlobalRateLimited() ? 4 : TRANSCRIBE_CONCURRENCY;
+  // Keep burst concurrency capped at TRANSCRIBE_CONCURRENCY (3) to avoid initial 429/timeout spikes on wave 1.
+  const initialConcurrency = isGlobalRateLimited() ? 1 : TRANSCRIBE_CONCURRENCY;
   const perChunkSegments = await mapWithConcurrency(
     chunks,
     initialConcurrency,
@@ -1168,7 +1221,13 @@ export async function transcribeChunks(
       const useFastTranscribe = options.language === 'en';
       if (useFastTranscribe) {
         try {
-          const plain = await transcribeChunkFast(audioAi, data, options.language, options.terms);
+          const plain = await transcribeChunkFast(
+            audioAi,
+            data,
+            options.language,
+            options.terms,
+            chunk.length
+          );
           if (plain) {
             chunkModelUsed = 'gemini-3.5-transcribe';
             chunkMode = 'fast';
@@ -3670,6 +3729,47 @@ function detectSourceLanguage(input: {
   return 'ar';
 }
 
+const TITLE_SUGGEST_DEADLINE_MS = 15_000;
+
+function sanitizeLectureTitleText(text: string): string {
+  return String(text || '')
+    .replace(/^["'«»`*#\-–—:\s]+/, '')
+    .replace(/["'«»`*.\s]+$/, '')
+    .replace(/^(title|عنوان|العنوان)\s*[:：\-]\s*/i, '')
+    .replace(/\.(mp4|mov|mkv|avi|webm|mp3|m4a|wav|ogg|pdf|pptx?)$/i, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 100);
+}
+
+/**
+ * Extracts a clean fallback lecture title directly from the first slide's heading
+ * (falling back to the first phrase of the overview only if no slide heading exists).
+ */
+export function extractFirstSlideTitle(
+  slideTexts?: string[],
+  overview?: string,
+  language?: LectureLanguage
+): string {
+  const cleanLines = (slideTexts || [])
+    .flatMap((t) => String(t || '').split(/\r?\n/))
+    .map((ln) => sanitizeLectureTitleText(ln))
+    .filter((ln) => ln.length >= 3 && !isFilenameOrPlaceholderTitle(ln));
+  const pickedSlide =
+    language === 'en'
+      ? cleanLines.find((ln) => !/[\u0600-\u06FF]/.test(ln)) || cleanLines[0]
+      : cleanLines[0];
+  if (pickedSlide) {
+    return pickedSlide.slice(0, 80).trim();
+  }
+  const overviewClean = String(overview || '').replace(/\s+/g, ' ').trim();
+  const firstOverviewPhrase = sanitizeLectureTitleText(overviewClean.split(/[.!،\n]/)[0] || '');
+  if (firstOverviewPhrase.length >= 3 && !isFilenameOrPlaceholderTitle(firstOverviewPhrase)) {
+    return firstOverviewPhrase.slice(0, 80).trim();
+  }
+  return '';
+}
+
 export async function suggestLectureTitle(input: {
   overview?: string;
   slideTexts?: string[];
@@ -3680,6 +3780,7 @@ export async function suggestLectureTitle(input: {
   const ai = getClient();
   const detectedLang = detectSourceLanguage(input);
   const overview = String(input.overview || '').replace(/\s+/g, ' ').trim().slice(0, 700);
+  const firstSlideFallback = extractFirstSlideTitle(input.slideTexts, overview, detectedLang);
   const slidesSample = (input.slideTexts || [])
     .slice(0, 10)
     .map((t, i) => `[${i + 1}] ${String(t || '').replace(/\s+/g, ' ').trim().slice(0, 240)}`)
@@ -3706,6 +3807,7 @@ export async function suggestLectureTitle(input: {
   ].filter(Boolean);
 
   if (!contextParts.length) {
+    if (firstSlideFallback) return firstSlideFallback;
     throw new Error('مفيش محتوى كافي لاقتراح عنوان للمحاضرة.');
   }
 
@@ -3723,20 +3825,15 @@ Rules:
 - Avoid generic words like "Lecture Recording", "Untitled", or "محاضرة مسجلة".
 - Max 80 characters.`;
 
-  const model = 'gemini-helium';
-  const sanitizeTitle = (text: string) =>
-    text
-      .replace(/^["'«»`*#\-–—:\s]+/, '')
-      .replace(/["'«»`*.\s]+$/, '')
-      .replace(/^(title|عنوان|العنوان)\s*[:：\-]\s*/i, '')
-      .replace(/\.(mp4|mov|mkv|avi|webm|mp3|m4a|wav|ogg|pdf|pptx?)$/i, '')
-      .replace(/\s+/g, ' ')
-      .trim()
-      .slice(0, 100);
-
+  const deadlineAt = Date.now() + TITLE_SUGGEST_DEADLINE_MS;
   const runOnce = async (extraReminder = '') => {
+    const remainingMs = deadlineAt - Date.now();
+    if (remainingMs < 1500) {
+      throw new Error(`REQUEST_TIMEOUT after ${Math.round(TITLE_SUGGEST_DEADLINE_MS / 1000)}s`);
+    }
+    const perAttemptMs = Math.max(1500, Math.min(remainingMs, 10_000));
     const interaction = await withRetry(
-      async () =>
+      async (model) =>
         ai.interactions.create({
           model,
           system_instruction: systemPrompt + extraReminder,
@@ -3744,36 +3841,42 @@ Rules:
           generation_config: { thinking_level: fastThinkingLevel(model) },
           store: false,
         }),
-      2,
-      25000
+      MODEL_POOL.length,
+      perAttemptMs,
+      MODEL_POOL
     );
     const raw =
       String(interaction.output_text || '')
         .split(/\r?\n/)
         .map((l) => l.trim())
         .find(Boolean) || '';
-    return sanitizeTitle(raw);
+    return sanitizeLectureTitleText(raw);
   };
 
-  let cleaned = await runOnce();
-  if (detectedLang === 'en' && /[\u0600-\u06FF]/.test(cleaned)) {
-    cleaned = await runOnce(
-      '\nCRITICAL RETRY: Your previous answer contained Arabic letters. Respond ONLY with English Latin letters (A-Z, numbers, spaces)!'
+  let cleaned = '';
+  try {
+    cleaned = await withAttemptTimeout(
+      (async () => {
+        let candidate = await runOnce();
+        if (detectedLang === 'en' && /[\u0600-\u06FF]/.test(candidate) && deadlineAt - Date.now() > 3500) {
+          candidate = await runOnce(
+            '\nCRITICAL RETRY: Your previous answer contained Arabic letters. Respond ONLY with English Latin letters (A-Z, numbers, spaces)!'
+          );
+        }
+        return candidate;
+      })(),
+      Math.max(1000, deadlineAt - Date.now())
     );
+  } catch (err) {
+    console.warn(
+      `[suggest-title] falling back to slide 1 heading (err=${err instanceof Error ? err.message : err}) -> "${firstSlideFallback}"`
+    );
+    if (firstSlideFallback) return firstSlideFallback;
+    throw err;
   }
+
   if (!cleaned || isFilenameOrPlaceholderTitle(cleaned)) {
-    // Hard safety fallback: pull the first informative heading from slide texts or overview.
-    const firstSlideLine = (input.slideTexts || [])
-      .flatMap((t) => String(t || '').split(/\r?\n/))
-      .map((ln) => sanitizeTitle(ln))
-      .find((ln) => ln.length >= 6 && !isFilenameOrPlaceholderTitle(ln));
-    const firstOverviewPhrase = sanitizeTitle(overview.split(/[.!،\n]/)[0] || '');
-    const contentFallback =
-      (detectedLang === 'en' && firstSlideLine && !/[\u0600-\u06FF]/.test(firstSlideLine)
-        ? firstSlideLine
-        : firstSlideLine || firstOverviewPhrase)
-        .slice(0, 80);
-    if (contentFallback.length >= 3) cleaned = contentFallback;
+    if (firstSlideFallback) return firstSlideFallback;
   }
 
   if (!cleaned) {
@@ -4141,7 +4244,27 @@ const CORE_SAFE_AR_WORDS = new Set([
   'واحد', 'اتنين', 'اثنين', 'تلاتة', 'ثلاثة', 'أربعة', 'اربعة', 'خمسة', 'ستة',
   'سبعة', 'تمانية', 'تسعة', 'عشرة', 'تمام', 'طيب', 'خلاص', 'يلا', 'بص', 'بصوا',
   'شوف', 'شوفوا', 'فاهم', 'فاهمين', 'واضح', 'صح', 'غلط', 'أيوة', 'ايوه', 'نعم',
+  'أي', 'اي', 'كلمة', 'كلمه', 'الكلمة', 'جوه', 'برة', 'برضه', 'برضو', 'لسه', 'عادي',
+  'كويس', 'كويسة', 'الكويس', 'خالص', 'أصلا', 'اصلا', 'وكده', 'كده', 'حصل', 'حصلها',
+  'بيحصلها', 'يحصلها', 'يحصلهم', 'يحصله', 'نعمل', 'عملت', 'عملش', 'عملناش', 'بنعمل',
+  'ونعمل', 'أثناء', 'اثناء', 'ترجع', 'يرجع', 'ويرجع', 'وترجع', 'تشرب', 'الست', 'للست',
+  'مشاكل', 'المشاكل', 'ضغط', 'الضغط', 'المقصود', 'لكل', 'فيش', 'مفيش', 'مافيش',
+  'بتاعه', 'بتاعنا', 'بتاعكم', 'بتاعتو', 'بنلاقيه', 'نلاقيه', 'نلاقي', 'بيدينا',
+  'بتدينا', 'ظاهره', 'ظاهرة', 'دكتور', 'دكتورة', 'الدكتور', 'الدكتورة', 'شباب',
+  'مرحلة', 'مدة', 'لون', 'لونها', 'اللون', 'وزن', 'الوزن', 'حامل', 'الولادة', 'والدة',
+  'الحاجات', 'البسيطة', 'المشهورة', 'المفروض', 'الدرجة', 'نفسها', 'طول', 'طوله',
+  'بدأت', 'تبدأ', 'يبدا', 'بيبدأ', 'يتفرز', 'عضلات', 'موجودة', 'بتنزل', 'بيحسن',
+  'بتحسن', 'عارف', 'عارفين', 'دوما', 'عموما', 'معانا', 'جامد', 'جامدة', 'تقوم',
+  'عليها', 'يشيل', 'سائل', 'بنعرف', 'بنعرفها', 'بنقولها', 'بنعلمها', 'بتاخد',
+  'كله', 'كلها', 'نص', 'خوف', 'تاني', 'التاني', 'الثانية', 'مسئول', 'مسؤول',
+  'اسمها', 'اسمه', 'عشان', 'حالتها', 'للحالة', 'فده', 'فهي', 'فهو', 'موجود',
+  'تبقاش', 'بتبقاش', 'بترضعش', 'بيحول', 'تطرقش', 'تعبانة', 'وتعبانة', 'القوي',
+  'تعرضت', 'واتلغت', 'ببقى', 'بتقولها', 'بيقولها', 'أخذناها', 'يعتبر', 'يعتبروا',
+  'يتكلم', 'موضوع', 'المعدل', 'العلاقة', 'القيمة', 'الجدول', 'الصورة', 'الشكل',
+  'تؤثر', 'تزيد', 'تقل', 'عكسية', 'طردية',
 ]);
+
+const KNOWN_SAFE_AR_TRANSLIT_FALSE_POSITIVES = /^(?:[وفبلك]?ال)?دكتور[ةات]?$/;
 
 const SUSPICIOUS_TRANSLIT_RE =
   /(?:يشن|يزم|يتي|ينس|تور|بتور|سيشن|فانكشن|كويري|ألجوريزم|داتابيز|نورمال|أبنورمال|فيرست|سكند|ثرد|فورث|مايلد|مودريت|سيفر|ميجر|ماينر|كومون|هاير|توتال|بارشال|دايركت|إندايركت|بوزيتيف|نيجاتيف|برايمري|تيرشري|سنجل|دابل|تربل|سمول|لارج|شورت|لونج|بيج|بريج|بريجن|لاكتيش|تيرات|فيتوس|بلاسنت|أبسورب|ديستريب|إكسكري|ريسبت|هيبات|رينال|أكيوت|كرونيك|ستاتوس|سيديش|أتاكس|توكسيس|كونترإند|بايوفيل|إبيليب|سيجر|ترايمست|كومبلين|سيمبتوم|سلايد|تيبل|سيستم|بروسيس|ستيب|ستيدج|سكور|رينج|أوبشن|بوينت|تشانل|هايبوت|هايبرت|برونكو|فالبرو|لاموتر|ليفيتير|جابابنت|كرباماز|فينايت|تشين|كالسي|صودي|بوتاسي|أسيد|بروم|[پچگڤژ])/;
@@ -4152,10 +4275,24 @@ const ACRONYM_SPELLOUT_RE =
 const ARABIC_COMMON_ADJ_PAIR_RE =
   /(?:^|\s)(?:مور|ليس|ليست|هاي|لور|لو\s+(?:دوز|ريسك|ليفل|ريت|بوينت)|إيرلي|والليت|ليت|سيم|أذر|نكست|لاست|مين|ريت|تايب|فيز|تست|فورم|دوز|ليفل|جروب|كلاس|كيس|سايد|هاف|لايف|أنتي|بيشنت)(?:\s|$)/;
 
+function isSafeArabicCoreWord(rawWord: string): boolean {
+  // Explicitly exclude tatweel (\u0640) because it falls inside \u0621-\u064A!
+  const w = rawWord.replace(/[^\u0621-\u064A]|\u0640/g, '');
+  if (w.length < 2) return true;
+  if (CORE_SAFE_AR_WORDS.has(w)) return true;
+  const noProclitic = w.replace(/^[وفبلك]/, '');
+  if (noProclitic.length >= 2 && CORE_SAFE_AR_WORDS.has(noProclitic)) return true;
+  const noArticle = w.replace(/^[وفبلك]?ال/, '');
+  if (noArticle.length >= 2 && CORE_SAFE_AR_WORDS.has(noArticle)) return true;
+  return false;
+}
+
 /**
  * Determines whether a transcript line warrants a targeted Pass 2 terminology audit.
- * Designed to avoid wasting tokens on clearly pure-Arabic lines while catching every
- * suspicious transliteration, mixed Arabic+Latin boundary, long loanword, or learned stem.
+ * Filters out clean Arabic lines (including Arabic + already-English terms framed by
+ * articles/proclitics like "الـ Postpartum" or everyday words like "الدكتور"),
+ * while keeping high recall for genuine transliterations, mixed scripts, long loanwords,
+ * and learned Pass-1 stems.
  */
 export function isLineSuspiciousForTermAudit(
   text: string,
@@ -4171,13 +4308,17 @@ export function isLineSuspiciousForTermAudit(
     }
   }
 
-  // 2. Phonetic transliteration patterns, borrowed letters, acronym spell-outs, or English modifier words in Arabic script.
-  if (SUSPICIOUS_TRANSLIT_RE.test(clean)) return true;
+  // 2. Phonetic transliteration patterns (ignoring pure Arabic false positives like دكتور/دكتورة).
+  const rawTokens = clean.split(/\s+/).filter(Boolean);
+  for (const tok of rawTokens) {
+    const arOnly = tok.replace(/[^\u0621-\u064A]|\u0640/g, '');
+    if (arOnly && KNOWN_SAFE_AR_TRANSLIT_FALSE_POSITIVES.test(arOnly)) continue;
+    if (SUSPICIOUS_TRANSLIT_RE.test(tok)) return true;
+  }
   if (ACRONYM_SPELLOUT_RE.test(clean)) return true;
   if (ARABIC_COMMON_ADJ_PAIR_RE.test(clean)) return true;
 
-  // 2b. Glued mixed-script tokens like "أنxiety" (excluding standard Arabic prefixes و/ب/ل/ف/ك/الـ).
-  const rawTokens = clean.split(/\s+/).filter(Boolean);
+  // 2b. Glued mixed-script tokens like "أنxiety" or "ديimmediately" (excluding standard Arabic prefixes و/ب/ل/ف/ك/الـ).
   for (const tok of rawTokens) {
     const stripped = tok.replace(/^[وفبلك]?الـ?/, '').replace(/^[وفبلك]/, '');
     if (/[\u0621-\u064A][A-Za-z]|[A-Za-z][\u0621-\u064A]/.test(stripped)) {
@@ -4190,14 +4331,12 @@ export function isLineSuspiciousForTermAudit(
   if (arTokens.some((tok) => tok.replace(/\u0640/g, '').length >= 10)) return true;
 
   // 4. Adjacent-to-English rule: any non-core Arabic word immediately before or after a Latin word.
-  const tokens = clean.split(/\s+/).filter(Boolean);
-  for (let i = 0; i < tokens.length; i++) {
-    const isLatin = /[A-Za-z]{2,}/.test(tokens[i]);
+  for (let i = 0; i < rawTokens.length; i++) {
+    const isLatin = /[A-Za-z]{2,}/.test(rawTokens[i]);
     if (!isLatin) continue;
-    for (const neighbor of [tokens[i - 1], tokens[i + 1]]) {
+    for (const neighbor of [rawTokens[i - 1], rawTokens[i + 1]]) {
       if (!neighbor) continue;
-      const arWord = neighbor.replace(/[^\u0621-\u064A]/g, '');
-      if (arWord.length >= 2 && !CORE_SAFE_AR_WORDS.has(arWord)) {
+      if (!isSafeArabicCoreWord(neighbor)) {
         return true;
       }
     }
@@ -4465,23 +4604,26 @@ CRITICAL RULES:
     if (pass > 1 && passAppliedCount === 0 && passFailedBatchCount === 0) break;
     if (pass > 1 && passAppliedCount === 0 && passFailedBatchCount === batches.length) break;
 
-    // Pass 2+: audit ONLY suspicious lines (modified lines, failed lines, lines containing learned stems
-    // from Pass 1, or lines matching phonetic/adjacent-to-English suspicion heuristics) — skipping clean lines.
+    // Pass 2+: audit ONLY lines that actually failed Pass 1 or STILL contain suspicious words/stems —
+    // do NOT blindly re-send lines that Pass 1 already cleaned completely.
     const nextLines: Array<{ idx: number; text: string }> = [];
     for (const entry of allArabicLines) {
       const currentText = String(out[entry.idx].text || '').trim();
       if (!currentText || !/[\u0600-\u06FF]{2,}/.test(currentText)) continue;
       if (pass === 1) {
         const isSuspicious =
-          passTouchedLineIds.has(entry.idx) ||
           passFailedLineIds.has(entry.idx) ||
           isLineSuspiciousForTermAudit(currentText, learnedFromStems);
         if (isSuspicious) {
           nextLines.push({ idx: entry.idx, text: currentText });
         }
       } else {
-        // For optional Pass 3, only re-audit lines modified or failed in Pass 2.
-        if (passTouchedLineIds.has(entry.idx) || passFailedLineIds.has(entry.idx)) {
+        // For optional Pass 3, only re-audit lines failed in Pass 2 or still suspicious after Pass 2.
+        if (
+          passFailedLineIds.has(entry.idx) ||
+          (passTouchedLineIds.has(entry.idx) &&
+            isLineSuspiciousForTermAudit(currentText, learnedFromStems))
+        ) {
           nextLines.push({ idx: entry.idx, text: currentText });
         }
       }

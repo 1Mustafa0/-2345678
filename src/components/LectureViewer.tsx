@@ -66,6 +66,12 @@ import {
   uploadAndVerifySlidesToDrive,
 } from '../lib/driveSync';
 import {
+  dismissDriveUploadJob,
+  isDriveUploadJobActiveOrFailed,
+  retryBackgroundDriveUpload,
+  useDriveUploadJob,
+} from '../lib/driveUploadJobs';
+import {
   connectGoogleDrive,
   getDriveAccessToken,
   getIdTokenHeader,
@@ -257,6 +263,8 @@ export function LectureViewer({
   const [driveSyncState, setDriveSyncState] = useState<'idle' | 'uploading' | 'downloading'>('idle');
   const [driveProgress, setDriveProgress] = useState<number>(0);
   const [driveError, setDriveError] = useState<string>('');
+  const bgDriveJob = useDriveUploadJob(lectureId);
+  const [bgDriveRetryBusy, setBgDriveRetryBusy] = useState(false);
   const driveMetaLoadedRef = useRef<string | null>(null);
   const localCacheCheckedRef = useRef<string | null>(null);
   const driveAutoUploadAttemptedRef = useRef<string | null>(null);
@@ -863,6 +871,7 @@ export function LectureViewer({
     if (driveMetaLoadedRef.current !== lecture.id) return;
     if (!hasServerAudioFile && !localAudioUrl) return;
     if (driveAutoUploadAttemptedRef.current === lecture.id) return;
+    if (isDriveUploadJobActiveOrFailed(lecture.id)) return;
     if (driveSyncState !== 'idle') return;
     driveAutoUploadAttemptedRef.current = lecture.id;
     const timer = window.setTimeout(() => {
@@ -1321,6 +1330,7 @@ export function LectureViewer({
     if (isCloudOnly && !localSlidesUrl) return;
     if (!isCloudOnly && isPptSlides && serverRenderedSlideAssets.length === 0) return;
     if (driveSlidesAutoUploadAttemptedRef.current === lecture.id) return;
+    if (isDriveUploadJobActiveOrFailed(lecture.id)) return;
     if (driveSlidesSyncState !== 'idle') return;
     driveSlidesAutoUploadAttemptedRef.current = lecture.id;
     const delayMs = isVideoSlides ? 400 : 1200;
@@ -3599,6 +3609,83 @@ export function LectureViewer({
                 </span>
               ) : null}
             </>
+          )}
+        </div>
+      )}
+
+      {/* Parallel Google Drive upload progress / error warning with one-click Retry */}
+      {bgDriveJob && bgDriveJob.status !== 'done' && (
+        <div
+          className={`mb-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border px-4 py-3 text-xs ${
+            bgDriveJob.status === 'uploading'
+              ? 'border-indigo-200 bg-indigo-50/80 text-indigo-900 dark:border-indigo-800/60 dark:bg-indigo-950/35 dark:text-indigo-200'
+              : 'border-amber-300 bg-amber-50/90 text-amber-950 dark:border-amber-700/70 dark:bg-amber-950/40 dark:text-amber-100'
+          }`}
+        >
+          <div className="flex min-w-0 flex-1 items-start gap-2">
+            {bgDriveJob.status === 'uploading' ? (
+              <Loader2 className="mt-0.5 h-4 w-4 shrink-0 animate-spin text-indigo-600 dark:text-indigo-400" />
+            ) : (
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+            )}
+            <div className="min-w-0 flex-1 leading-relaxed">
+              <p className="font-semibold">
+                {bgDriveJob.errorMessage || bgDriveJob.label}
+              </p>
+              {bgDriveJob.status === 'uploading' && (
+                <div className="mt-2 flex items-center gap-2">
+                  <div className="h-1.5 w-full max-w-xs overflow-hidden rounded-full bg-indigo-200/80 dark:bg-indigo-900">
+                    <div
+                      className="h-full rounded-full bg-indigo-600 transition-all dark:bg-indigo-400"
+                      style={{ width: `${Math.max(4, Math.min(100, bgDriveJob.progressPct))}%` }}
+                    />
+                  </div>
+                  <span className="font-num text-[11px] font-bold">
+                    {bgDriveJob.progressPct}%
+                  </span>
+                </div>
+              )}
+            </div>
+          </div>
+          {bgDriveJob.status !== 'uploading' && (
+            <div className="flex shrink-0 items-center gap-1.5">
+              <button
+                type="button"
+                disabled={bgDriveRetryBusy}
+                onClick={async () => {
+                  setBgDriveRetryBusy(true);
+                  try {
+                    let tokenOverride: string | undefined;
+                    if (bgDriveJob.status === 'auth_error') {
+                      tokenOverride = await connectGoogleDrive(user?.email);
+                      setDriveConnected(hasDriveAccessToken(user?.uid));
+                    }
+                    const ok = await retryBackgroundDriveUpload(bgDriveJob.lectureId, tokenOverride);
+                    if (ok) flashToast('تم حفظ الملفات في Google Drive بنجاح');
+                  } catch {
+                    // Warning message stays visible with retry button
+                  } finally {
+                    setBgDriveRetryBusy(false);
+                  }
+                }}
+                className="inline-flex min-h-[36px] cursor-pointer items-center gap-1.5 rounded-lg bg-amber-600 px-3.5 py-1.5 text-xs font-bold text-white transition hover:bg-amber-700 disabled:opacity-50"
+              >
+                {bgDriveRetryBusy ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <RefreshCw className="h-3.5 w-3.5" />
+                )}
+                {bgDriveJob.status === 'auth_error' ? 'إعادة الربط والمحاولة' : 'إعادة المحاولة'}
+              </button>
+              <button
+                type="button"
+                aria-label="إخفاء التنبيه"
+                onClick={() => dismissDriveUploadJob(bgDriveJob.lectureId)}
+                className="cursor-pointer rounded-lg p-1.5 text-amber-800/70 hover:bg-amber-100 hover:text-amber-950 dark:text-amber-300/80 dark:hover:bg-amber-900/50"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
           )}
         </div>
       )}
